@@ -1,3 +1,9 @@
+> **Maya-HelperPool** —— [Project Maya](https://github.com/mw00/project-maya) 的非官方社区 Fork（*Unofficial community fork of Project Maya, not affiliated with or endorsed by Peasant Smith / Project Maya*）。
+>
+> - **项目目标：** 为 `maya-ds4`（DeepSeek-V4.1-Flash）扩展多辅助卡专家池（`DS4_HELPER=1,2,...`）与多卡读入分流能力。
+> - **Pascal (`sm_61`) 辅助卡支持矩阵：** NVIDIA R580 驱动 + CUDA 12.x。
+> - **开源协议与署名声明：** 延续上游 [MIT License](LICENSE)。Qwen4 引擎保留 Project Maya Attribution License 1.0 署名声明：*Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya*（详见 [LICENSES.md](LICENSES.md)）。
+
 <p align="center"><a href="README.md">English</a> | <a href="README.ja.md">日本語</a> | 简体中文 | <a href="README.pt-BR.md">Português</a></p>
 
 <p align="center"><img src="assets/maya-logo.png" width="128" alt="Maya logo"></p>

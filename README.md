@@ -1,3 +1,9 @@
+> **Maya-HelperPool** — *Unofficial community fork of [Project Maya](https://github.com/mw00/project-maya), not affiliated with or endorsed by Peasant Smith / Project Maya.*
+>
+> - **Goal:** Extend `maya-ds4` (DeepSeek-V4.1-Flash) with a multi-GPU Helper Expert Pool (`DS4_HELPER=1,2,...`) and multi-GPU read/offload distribution.
+> - **Pascal (`sm_61`) Helper GPU Support Matrix:** NVIDIA R580 driver + CUDA 12.x.
+> - **Licensing & Attribution:** Continues under the upstream [MIT License](LICENSE). The Qwen4 engine retains the Project Maya Attribution License 1.0: *Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya* (see [LICENSES.md](LICENSES.md)).
+
 <p align="center">English | <a href="README.ja.md">日本語</a> | <a href="README.zh-CN.md">简体中文</a> | <a href="README.pt-BR.md">Português</a></p>
 
 <p align="center"><img src="assets/maya-logo.png" width="128" alt="Maya logo"></p>

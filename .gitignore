@@ -77,3 +77,11 @@ build-vision.bat
 /maya-nightly-*.tokens.json
 /data/golden/
 bench/qwen4moe/
+
+# Maya-HelperPool fork safety & hygiene
+.venv/
+*.gguf
+*.bin
+info.md
+key.md
+*.patch

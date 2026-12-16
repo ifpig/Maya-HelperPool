@@ -4516,7 +4516,8 @@ class Service:
                 "tok_s": round(rate, 1) if state == "generating" else None,
                 "tok_s_mean": round(self._tok_s_mean(), 1) if state == "generating" else None,
                 "prefill_tok_s_mean": getattr(self.engine, "prefill_tok_s_mean", None) if s.get("busy") else None,
-                "tok_s_window_s": RATE_WINDOW_S if state == "generating" else None}
+                "tok_s_window_s": RATE_WINDOW_S if state == "generating" else None,
+                "reasoning_effort": s.get("reasoning_effort") if s.get("busy") else None}
         if state == "reading" and progress:
             live["prompt_read"], live["prompt_total"] = progress[0], progress[1]
         # the prompt the conversation cache already held (the Monitor's Context bar), from the engine's PP lines
@@ -5662,7 +5663,7 @@ class Service:
                 self.touch_telemetry()
                 hold[1] = True
                 self.status.update({k: mine[k] for k in ("busy", "phase", "prompt_tokens", "started", "tool", "tail",
-                                                         "max_tokens") if k in mine},
+                                                         "max_tokens", "reasoning_effort") if k in mine},
                                    generated=len(produced))
             if self.stopping or cancel.is_set():
                 break
@@ -5776,6 +5777,21 @@ class Service:
         # disconnected must not have the PREVIOUS request's decode figures recorded as its own.
         engine_last0 = getattr(self.engine, "last", None)
         calls: list[dict] = []                          # each finished engine call's DONE (segments()), merged at the end
+        raw_eff = (sampling or {}).get("reasoning_effort")
+        if raw_eff is None and isinstance((sampling or {}).get("reasoning"), dict):
+            raw_eff = sampling["reasoning"].get("effort")
+        if raw_eff is None and isinstance((sampling or {}).get("output_config"), dict):
+            raw_eff = sampling["output_config"].get("effort")
+        if not thinking:
+            req_effort = "off"
+        elif raw_eff is not None and str(raw_eff).strip().lower() in ("none", "off", "minimal", "disabled", "false", "no_think"):
+            req_effort = "off"
+        elif raw_eff is not None and str(raw_eff).strip():
+            req_effort = str(raw_eff).strip().lower() if isinstance(raw_eff, str) else str(raw_eff)
+        elif self.default_effort is not None:
+            req_effort = str(self.default_effort)
+        else:
+            req_effort = "high"
         counted, my_started, my_first, queued = False, time.time(), None, False
         stat = RequestStat()                            # this request's live figures
         stat.spec_off = request_spec_off(sampling)
@@ -5805,7 +5821,8 @@ class Service:
                 self.engine_for(self.alone_reason(sampling, emb))   # (two GPUs: what runs on the AMD GPU alone)
                 with self.status_lock:
                     self.status.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids), generated=0,
-                                       started=time.time(), tool=None, tail="", max_tokens=max_new)
+                                       started=time.time(), tool=None, tail="", max_tokens=max_new,
+                                       reasoning_effort=req_effort)
                     self.latest_request = stat
                     self.active += 1
                     self.touch_telemetry()
@@ -6319,6 +6336,7 @@ class Service:
                         if loaded else None,
                         "time": started, "duration_s": round(time.time() - started, 1), "finish": finish,
                         "api": (sampling or {}).get("_api"),
+                        "reasoning_effort": req_effort,
                         "prefill_tok_s": round((len(ids) - (last.get("reused") or 0)) / (last["prompt_ms"] / 1000), 1)
                         if last.get("prompt_ms") and len(ids) > (last.get("reused") or 0) else None,
                         "prompt_tokens": len(ids), "reused": last.get("reused"), "output_tokens": n,
@@ -6376,6 +6394,8 @@ class Service:
                     hold[1] = False
                     self.active -= 1
                 self.status["busy"] = self.active > 0
+                if not self.status["busy"]:
+                    self.status["reasoning_effort"] = None
             if book is not None and self.savings is not None:
                 self.savings.add(*book[:3], who=book[3])
         was = parser.state

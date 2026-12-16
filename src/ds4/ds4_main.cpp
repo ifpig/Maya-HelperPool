@@ -873,6 +873,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     if (m.ablate_loaded())   // (--ablate: GEN ablate=0|1 turns its projection off / on for the request)
         std::printf("INFO ablate=1 ablate_default=%d\n", m.ablating() ? 1 : 0);
     const bool abl_default = m.ablating();   // (a GEN without ablate=: as the engine started)
+    // Opt-in (default OFF): allow homogeneous default-ablate deployments (--ablate-default on) to keep/reuse
+    // cross-session KV slots & shared prefixes while still isolating any request whose ablate flag differs.
+    const bool slot_keep_ablate =
+        std::getenv("MAYA_DS4_SLOT_KEEP_ABLATE") != nullptr && std::atoi(std::getenv("MAYA_DS4_SLOT_KEEP_ABLATE")) != 0;
+    const auto abl_blocks_slot = [&](bool is_abl) { return slot_keep_ablate ? (is_abl != abl_default) : is_abl; };
     if (m.seq_count() > 1)   // (--parallel: n conversations at once, GEN rid=<id>)
         std::printf("READY %lld stop multi=%d\n", (long long) m.max_context(), m.seq_count());
     else
@@ -1159,7 +1164,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     };
     // the conversation in the model into a slot (the state is lost otherwise: another one takes the model)
     const auto slot_put = [&](const char* why) {
-        if (slot_max <= 0 || m.ablating()) return;   // (an abliterated conversation is not kept: read again)
+        if (slot_max <= 0 || abl_blocks_slot(m.ablating())) return;   // (an abliterated conversation is not kept unless opted in)
         const std::vector<int32_t>& t = m.tokens();
         if (t.size() < slot_min) return;   // (a fresh engine's 0-token state is no conversation: nothing to set aside)
         std::vector<maya::ds4::PicMark> marks;   // (the state's pictures: what the slot keeps of them - no pixels,
@@ -1338,7 +1343,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // the state as the read keeps it at a shared start: kept apart (a copy of it), unless it already is
     const auto prefix_keep = [&]() {
         const std::vector<int32_t>& t = m.tokens();
-        if (prefix_max <= 0 || t.size() < prefix_min || m.ablating()) return;   // (nor an abliterated start)
+        if (prefix_max <= 0 || t.size() < prefix_min || abl_blocks_slot(m.ablating())) return;   // (nor an abliterated start unless opted in)
         for (Prefix& p : prefixes)
             if (p.tokens == t) {
                 p.used = ++prefix_clock;
@@ -1663,7 +1668,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // (2048 tokens: the one-GPU chunk) is read in place
         const bool in_place = !state_is_prefix && n_state > 0 && c == n_state && n_state < r.ids.size();
         size_t slot_len = 0;
-        const bool slot_covers_more = in_place && !abl && !r.cold &&
+        const bool slot_covers_more = in_place && !abl_blocks_slot(abl) && !r.cold &&
                                       slot_best(r.ids, pics, n_state + (size_t) 2048, slot_len) != SIZE_MAX;
         // DS4_REUSE_CHECK: where the prompt meets every state held, before this prompt changes any of them
         struct ReuseScan {
@@ -1676,7 +1681,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             const double rc_t0 = now_ms();
             const std::vector<int>& p = r.ids;
             const size_t n = p.size();
-            const bool share = !abl && !r.cold;   // (as slot_take / prefix_find: nothing kept is taken back otherwise)
+            const bool share = !abl_blocks_slot(abl) && !r.cold;   // (as slot_take / prefix_find: nothing kept is taken back otherwise)
             const auto lcp = [&p, n](const auto& t) {
                 const size_t lim = std::min(t.size(), n);
                 size_t k = 0;
@@ -1741,10 +1746,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             bool whole = false;
             // (a kept shared start, when it covers more than the state itself can go back to; a kept conversation
             //  only when it covers more than either)
-            const int pi = abl || r.cold ? -1 : prefix_find(r.ids, pics, rs > 0 ? (size_t) rs : 0);
+            const int pi = abl_blocks_slot(abl) || r.cold ? -1 : prefix_find(r.ids, pics, rs > 0 ? (size_t) rs : 0);
             const size_t plen = pi >= 0 ? prefixes[(size_t) pi].tokens.size() : 0;
             const size_t back =
-                abl || r.cold ? 0 : slot_take(r.ids, pics, std::max(rs > 0 ? (size_t) rs : 0, plen), whole);
+                abl_blocks_slot(abl) || r.cold ? 0 : slot_take(r.ids, pics, std::max(rs > 0 ? (size_t) rs : 0, plen), whole);
             beat();
             if (back > 0) {
                 from = back;

@@ -1252,6 +1252,14 @@ struct VsPack512 {
 __global__ void write_vs512_kernel(int* __restrict__ dst, VsPack512 p, int n) {
     for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) dst[i] = p.v[i];
 }
+__global__ void hp_f16_to_f32_kernel(const uint16_t* __restrict__ src, float* __restrict__ dst, size_t n) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = __half2float(__ushort_as_half(src[i]));
+}
+__global__ void hp_add_f16_kernel(float* __restrict__ acc, const uint16_t* __restrict__ src, size_t n) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) acc[i] += __half2float(__ushort_as_half(src[i]));
+}
 }  // namespace
 
 struct Model::Impl {
@@ -1983,6 +1991,12 @@ struct Model::Impl {
     // DS4_HELPER_PROMPT=1 (opt-in): compute static helper-owned experts in place on helper_id during prefill
     // instead of streaming their weights over PCIe/USB4 to the lead GPU.
     bool hp_want = ds4_env("DS4_HELPER_PROMPT") != nullptr && std::atoi(ds4_env("DS4_HELPER_PROMPT")) != 0;
+    // DS4_HELPER_PROMPT_F16=1 (opt-in): transfer helper prompt activations and outputs in FP16 (half PCIe traffic).
+    bool hp_f16 = hp_want && ds4_env("DS4_HELPER_PROMPT_F16") != nullptr &&
+                  std::atoi(ds4_env("DS4_HELPER_PROMPT_F16")) != 0;
+    // DS4_HELPER_OVERLAP=1 (opt-in): overlap lead D2H staging on d.st2 with routing/shared expert so helpers start earlier.
+    bool hp_overlap = hp_want && ds4_env("DS4_HELPER_OVERLAP") != nullptr &&
+                      std::atoi(ds4_env("DS4_HELPER_OVERLAP")) != 0;
     // DS4_HELPER_DIRECT=1 (opt-in): in decode, when a layer has 0 CPU-lane experts (every expert in lead VRAM or
     // helper pool), wait directly on helper_flags and read helper_res on the lead GPU, skipping the CPU bounce.
     bool hd_want = ds4_env("DS4_HELPER_DIRECT") != nullptr && std::atoi(ds4_env("DS4_HELPER_DIRECT")) != 0;
@@ -17888,18 +17902,19 @@ struct Model::Impl {
         const int old_cap = hp.h_cap;
         const int new_cap = std::max(need_cap, std::max(hp.C > 0 ? hp.C : hp.tile_want, chunk));
         const size_t D = (size_t) g.dim;
+        const size_t xbytes = hp_f16 ? 2u : 4u;
         float* nx = nullptr;
         int* nridx = nullptr;
         float* nrw = nullptr;
         std::vector<float*> nouts(helpers.size(), nullptr);
-        bool ok = cudaHostAlloc((void**) &nx, align256((size_t) new_cap * D * 4),
+        bool ok = cudaHostAlloc((void**) &nx, align256((size_t) new_cap * D * xbytes),
                                 cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
                   cudaHostAlloc((void**) &nridx, align256((size_t) new_cap * kPicks * 4),
                                 cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
                   cudaHostAlloc((void**) &nrw, align256((size_t) new_cap * kPicks * 4),
                                 cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess;
         for (size_t hi = 0; hi < helpers.size() && ok; ++hi) {
-            ok = cudaHostAlloc((void**) &nouts[hi], align256((size_t) new_cap * D * 4),
+            ok = cudaHostAlloc((void**) &nouts[hi], align256((size_t) new_cap * D * xbytes),
                                cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess;
         }
         if (!ok) {
@@ -17915,7 +17930,10 @@ struct Model::Impl {
         if (old_cap > 0) {
             int cur = 0;
             cudaGetDevice(&cur);
-            if (cudaSetDevice(d.id) == cudaSuccess) cudaStreamSynchronize(d.st);
+            if (cudaSetDevice(d.id) == cudaSuccess) {
+                cudaStreamSynchronize(d.st);
+                if (d.st2 != nullptr) cudaStreamSynchronize(d.st2);
+            }
             cudaSetDevice(cur);
         }
         hp_free_host();
@@ -17925,8 +17943,8 @@ struct Model::Impl {
         for (size_t hi = 0; hi < helpers.size(); ++hi) helpers[hi].hp.h_out = nouts[hi];
         hp.h_cap = new_cap;
         if (old_cap > 0) {
-            std::fprintf(stderr, "ds4: DS4_HELPER_PROMPT resized host pinned staging %d -> %d (GPU tile %d)\n",
-                         old_cap, new_cap, hp.C);
+            std::fprintf(stderr, "ds4: DS4_HELPER_PROMPT resized host pinned staging %d -> %d (GPU tile %d%s)\n",
+                         old_cap, new_cap, hp.C, hp_f16 ? ", FP16 wire" : "");
             std::fflush(stderr);
         }
         return true;
@@ -17969,11 +17987,13 @@ struct Model::Impl {
                     tmp_allocs[hi].push_back(p);
                     return p;
                 };
-                if (!hd.integrated) {
+                if (!hd.integrated || hp_f16) {
                     pd.d_x = (float*) hdev((size_t) tile * D * 4);
+                    pd.d_out = (float*) hdev((size_t) tile * D * 4);
+                }
+                if (!hd.integrated) {
                     pd.d_ridx = (int*) hdev((size_t) tile * kPicks * 4);
                     pd.d_rw = (float*) hdev((size_t) tile * kPicks * 4);
-                    pd.d_out = (float*) hdev((size_t) tile * D * 4);
                 }
                 pd.x16 = (uint16_t*) hdev((size_t) tile * D * 2);
                 pd.bounds = (int*) hdev(2048 * 4);
@@ -18024,8 +18044,10 @@ struct Model::Impl {
         if (!hp_ensure_host(d, C, err)) return false;
         hp.ready = true;
         for (size_t hi = 0; hi < helpers.size(); ++hi)
-            std::fprintf(stderr, "ds4: helper[%zu] CUDA%d prompt path ready (tile %d, host_cap %d, %s, DS4_HELPER_PROMPT)\n",
-                         hi, helpers[hi].id, hp.C, hp.h_cap, helpers[hi].integrated ? "zero-copy unified" : "staged DMA");
+            std::fprintf(stderr,
+                         "ds4: helper[%zu] CUDA%d prompt path ready (tile %d, host_cap %d, %s%s%s, DS4_HELPER_PROMPT)\n",
+                         hi, helpers[hi].id, hp.C, hp.h_cap, helpers[hi].integrated ? "zero-copy unified" : "staged DMA",
+                         hp_f16 ? ", FP16 wire" : "", hp_overlap ? ", overlap" : "");
         std::fflush(stderr);
         return true;
     }
@@ -18052,27 +18074,50 @@ struct Model::Impl {
             if (ok) {
                 cudaStream_t hs = hd.st;
                 auto run_tile = [&](int tok0, int nt, const std::vector<int>& bh) -> bool {
+                    const size_t ob = hp_f16 ? 2u : 4u;
                     if (bh[(size_t) nh] <= 0) {
+                        uint8_t* dst = ((uint8_t*) pd.h_out) + (size_t) tok0 * D * ob;
                         if (hd.integrated)
-                            return cudaMemsetAsync(pd.h_out + (size_t) tok0 * D, 0, (size_t) nt * D * 4, hs) == cudaSuccess;
-                        std::memset(pd.h_out + (size_t) tok0 * D, 0, (size_t) nt * D * 4);
+                            return cudaMemsetAsync(dst, 0, (size_t) nt * D * ob, hs) == cudaSuccess;
+                        std::memset(dst, 0, (size_t) nt * D * ob);
                         return true;
                     }
-                    float* hx = hd.integrated ? (hp.h_x + (size_t) tok0 * D) : pd.d_x;
+                    uint16_t* hx16 = (hd.integrated && hp_f16) ? (((uint16_t*) hp.h_x) + (size_t) tok0 * D) : pd.x16;
+                    float* hx = (hd.integrated && !hp_f16) ? (hp.h_x + (size_t) tok0 * D) : pd.d_x;
                     int* hridx = hd.integrated ? (hp.h_ridx + (size_t) tok0 * kPicks) : pd.d_ridx;
                     float* hrw = hd.integrated ? (hp.h_rw + (size_t) tok0 * kPicks) : pd.d_rw;
-                    float* hout = hd.integrated ? (pd.h_out + (size_t) tok0 * D) : pd.d_out;
+                    float* hout = (hd.integrated && !hp_f16) ? (pd.h_out + (size_t) tok0 * D) : pd.d_out;
                     bool tok = true;
                     if (!hd.integrated) {
-                        tok = cudaMemcpyAsync(hx, hp.h_x + (size_t) tok0 * D, (size_t) nt * D * 4,
-                                              cudaMemcpyHostToDevice, hs) == cudaSuccess &&
+                        if (hp_f16)
+                            tok = cudaMemcpyAsync(hx16, ((const uint16_t*) hp.h_x) + (size_t) tok0 * D,
+                                                  (size_t) nt * D * 2, cudaMemcpyHostToDevice, hs) == cudaSuccess;
+                        else
+                            tok = cudaMemcpyAsync(hx, hp.h_x + (size_t) tok0 * D, (size_t) nt * D * 4,
+                                                  cudaMemcpyHostToDevice, hs) == cudaSuccess;
+                        tok = tok &&
                               cudaMemcpyAsync(hridx, hp.h_ridx + (size_t) tok0 * kPicks, (size_t) nt * kPicks * 4,
                                               cudaMemcpyHostToDevice, hs) == cudaSuccess &&
                               cudaMemcpyAsync(hrw, hp.h_rw + (size_t) tok0 * kPicks, (size_t) nt * kPicks * 4,
                                               cudaMemcpyHostToDevice, hs) == cudaSuccess;
                     }
                     if (tok) {
-                        x3::rows_f16(hx, D, nullptr, nt, D, pd.x16, hs);
+                        if (hp_f16) {
+                            bool has_light = false;
+                            for (int i = 0; i < nh; ++i) {
+                                const int r = bh[(size_t) i + 1] - bh[(size_t) i];
+                                if (r > 0 && r <= 16) {
+                                    has_light = true;
+                                    break;
+                                }
+                            }
+                            if (has_light) {
+                                const size_t n = (size_t) nt * D;
+                                hp_f16_to_f32_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, hs>>>(hx16, hx, n);
+                            }
+                        } else {
+                            x3::rows_f16(hx, D, nullptr, nt, D, hx16, hs);
+                        }
                         moe_sort(hridx, nt, L0.k_exp, L0.hp_vs_devs[hi], nh + 1, pd.bounds, pd.row_tok, pd.pos, hs);
                         tok = cudaMemsetAsync(hout, 0, (size_t) nt * D * 4, hs) == cudaSuccess;
                     }
@@ -18099,15 +18144,22 @@ struct Model::Impl {
                             sa.n_embd = D;
                             sa.n_ff = FF;
                             sa.limit = g.lim;
-                            gg::set_gate_up(sa, hx, D, pd.row_tok + a, pd.h16, FF, hs, pd.x16);
+                            gg::set_gate_up(sa, hx, D, pd.row_tok + a, pd.h16, FF, hs, hx16);
                             gg::set_down(sa, pd.h16, FF, pd.y, D, hs);
                             moe_combine(hout, pd.y, pd.pos, hrw, nt, L0.k_exp, a, a + nrows, D, hs);
                         }
                         i0 = j;
                     }
-                    if (tok && !hd.integrated)
+                    if (tok && hp_f16) {
+                        uint16_t* o16 = hd.integrated ? (((uint16_t*) pd.h_out) + (size_t) tok0 * D) : pd.x16;
+                        x3::rows_f16(hout, D, nullptr, nt, D, o16, hs);
+                        if (!hd.integrated)
+                            tok = cudaMemcpyAsync(((uint16_t*) pd.h_out) + (size_t) tok0 * D, o16, (size_t) nt * D * 2,
+                                                  cudaMemcpyDeviceToHost, hs) == cudaSuccess;
+                    } else if (tok && !hd.integrated) {
                         tok = cudaMemcpyAsync(pd.h_out + (size_t) tok0 * D, hout, (size_t) nt * D * 4,
                                               cudaMemcpyDeviceToHost, hs) == cudaSuccess;
+                    }
                     return tok;
                 };
 
@@ -18171,8 +18223,17 @@ struct Model::Impl {
             }
             for (int off = 0; off < T; off += hp.C) {
                 const int nt = std::min(hp.C, T - off);
-                CK(cudaMemcpyAsync(c.y, pd.h_out + (size_t) off * D, (size_t) nt * D * 4, cudaMemcpyHostToDevice, d.st));
-                moe_combine(c.acc + (size_t) off * D, c.y, hp.ppos, hp.pone, nt, 1, 0, nt, g.dim, d.st);
+                if (hp_f16) {
+                    const size_t n = (size_t) nt * D;
+                    CK(cudaMemcpyAsync(c.y, ((const uint16_t*) pd.h_out) + (size_t) off * D, n * 2,
+                                       cudaMemcpyHostToDevice, d.st));
+                    hp_add_f16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, d.st>>>(
+                        c.acc + (size_t) off * D, (const uint16_t*) c.y, n);
+                } else {
+                    CK(cudaMemcpyAsync(c.y, pd.h_out + (size_t) off * D, (size_t) nt * D * 4,
+                                       cudaMemcpyHostToDevice, d.st));
+                    moe_combine(c.acc + (size_t) off * D, c.y, hp.ppos, hp.pone, nt, 1, 0, nt, g.dim, d.st);
+                }
             }
             if (!hp.logged && pd.jobs == (long long) g.nl) {
                 hp.logged = true;
@@ -21868,7 +21929,20 @@ struct Model::Impl {
         if (!hc_mix_chunk(d, c, c.h, l.hcf_fn, T, c.mix, err)) return false;
         hc_split(c.mix, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, T, c.f_pre, c.f_post, c.f_comb, s);
         hc_pre_norm(c.h, c.a_pre, l.ffn_norm, D, H, T, g.eps, c.x, s);
-        x3::rows_f16(c.x, D, nullptr, T, D, c.x16, s);
+        const bool hpp = mi == 0 && hp_layer_ok(L0, c);
+        const bool hp_side = hpp && hp_overlap && o.seqs == 1 && d.st2 != nullptr && d.ol_go != nullptr &&
+                             d.ol_q != nullptr;
+        if (hp_f16) x3::rows_f16(c.x, D, nullptr, T, D, c.x16, s);
+        if (hp_side) {
+            if (!hp_ensure(d, c.C, err)) return false;
+            CK(cudaEventRecord(d.ol_go, s));
+            CK(cudaStreamWaitEvent(d.st2, d.ol_go, 0));
+            if (hp_f16)
+                CK(cudaMemcpyAsync(hp.h_x, c.x16, (size_t) T * D * 2, cudaMemcpyDeviceToHost, d.st2));
+            else
+                CK(cudaMemcpyAsync(hp.h_x, c.x, (size_t) T * D * 4, cudaMemcpyDeviceToHost, d.st2));
+        }
+        if (!hp_f16) x3::rows_f16(c.x, D, nullptr, T, D, c.x16, s);
         gemv_f32(l.gate_w, c.x, l.n_exp, D, T, c.glog, 1024, s);   // (F32 x: the token path's bits)
         for (int r0 = 0; r0 < T; r0 += kVlRows) {   // (route()'s image bits cover kVlRows rows a call)
             const int nr = std::min(kVlRows, T - r0);
@@ -21877,8 +21951,7 @@ struct Model::Impl {
             route(c.glog + (size_t) r0 * 1024, l.gate_bias, l.n_exp, l.k_exp, nr, g.route_scale,
                   c.ridx + (size_t) r0 * kPicks, c.rw + (size_t) r0 * kPicks, s, l.gate_bias_vl, vl ? &vb : nullptr);
         }
-        const bool hpp = mi == 0 && hp_layer_ok(L0, c);
-        if (hpp && !hp_ensure(d, c.C, err)) return false;
+        if (hpp && !hp_side && !hp_ensure(d, c.C, err)) return false;
         const int hp_v0 = L0.pv_n + (int) L0.host_list.size();
         const int n_vs = hp_v0 + (hpp ? L0.hp_n : 0);
         if (l.n_exp <= 512) {
@@ -21889,11 +21962,22 @@ struct Model::Impl {
             CK(cudaMemcpyAsync(l.vs_dev, l.vs_pin, (size_t) l.n_exp * 4, cudaMemcpyHostToDevice, s));   // (this member's)
         }
         moe_sort(c.ridx, T, l.k_exp, l.vs_dev, n_vs, c.bounds, c.row_tok, c.pos, s);
-        CK(cudaMemcpyAsync(c.bounds_pin, c.bounds, (size_t) (n_vs + 1) * 4, cudaMemcpyDeviceToHost, s));
-        if (hpp) {
-            CK(cudaMemcpyAsync(hp.h_x, c.x, (size_t) T * D * 4, cudaMemcpyDeviceToHost, s));
-            CK(cudaMemcpyAsync(hp.h_ridx, c.ridx, (size_t) T * kPicks * 4, cudaMemcpyDeviceToHost, s));
-            CK(cudaMemcpyAsync(hp.h_rw, c.rw, (size_t) T * kPicks * 4, cudaMemcpyDeviceToHost, s));
+        if (hp_side) {
+            CK(cudaEventRecord(d.ol_q, s));
+            CK(cudaStreamWaitEvent(d.st2, d.ol_q, 0));
+            CK(cudaMemcpyAsync(c.bounds_pin, c.bounds, (size_t) (n_vs + 1) * 4, cudaMemcpyDeviceToHost, d.st2));
+            CK(cudaMemcpyAsync(hp.h_ridx, c.ridx, (size_t) T * kPicks * 4, cudaMemcpyDeviceToHost, d.st2));
+            CK(cudaMemcpyAsync(hp.h_rw, c.rw, (size_t) T * kPicks * 4, cudaMemcpyDeviceToHost, d.st2));
+        } else {
+            CK(cudaMemcpyAsync(c.bounds_pin, c.bounds, (size_t) (n_vs + 1) * 4, cudaMemcpyDeviceToHost, s));
+            if (hpp) {
+                if (hp_f16)
+                    CK(cudaMemcpyAsync(hp.h_x, c.x16, (size_t) T * D * 2, cudaMemcpyDeviceToHost, s));
+                else
+                    CK(cudaMemcpyAsync(hp.h_x, c.x, (size_t) T * D * 4, cudaMemcpyDeviceToHost, s));
+                CK(cudaMemcpyAsync(hp.h_ridx, c.ridx, (size_t) T * kPicks * 4, cudaMemcpyDeviceToHost, s));
+                CK(cudaMemcpyAsync(hp.h_rw, c.rw, (size_t) T * kPicks * 4, cudaMemcpyDeviceToHost, s));
+            }
         }
         // (MAYA_MIXED_HELPER, DS4_RHELPER_PROMPT: the helper's share of the chunk's experts out before the shared expert)
         const bool rhp = mi == 0 && rh_p_ok(L0, c, T);
@@ -21909,6 +21993,11 @@ struct Model::Impl {
         const bool xsum = c.acc64 != nullptr && chunk_par();   // (moe_combine_x's: from 0 each layer)
         if (xsum) CK(cudaMemsetAsync(c.acc64, 0, (size_t) T * D * sizeof(long long), s));
         prof_mark(d, 2, true);
+        unsigned hp_ran_mask = 0u;
+        if (hp_side) {
+            CK(cudaStreamSynchronize(d.st2));
+            if (!hp_launch(L0, T, c.bounds_pin, hp_v0, hp_ran_mask, err)) return false;
+        }
         // the expert stream's copies keep going while the device runs this layer's attention, routing and shared
         // expert: the next items (this layer's likely experts, queued when the layer before routed) go out as they
         // are ready and ring slots free, not only once the bounds are back (DS4_FLOW_PUMP_WAIT=0: wait as before)
@@ -21921,8 +22010,7 @@ struct Model::Impl {
             }
         CK(cudaStreamSynchronize(s));
         std::vector<int> b(c.bounds_pin, c.bounds_pin + n_vs + 1);
-        unsigned hp_ran_mask = 0u;
-        if (hpp && !hp_launch(L0, T, b.data(), hp_v0, hp_ran_mask, err)) return false;
+        if (hpp && !hp_side && !hp_launch(L0, T, b.data(), hp_v0, hp_ran_mask, err)) return false;
         // pv_n is this run's resident prefix: slots lent to buffers are streamed, not hits.
         if (S.collect_prefill && !S.prefill.add_bounds(b.data(), (size_t) n_vs, (size_t) L0.pv_n)) {
             err = "invalid prefill routing bounds for statistics";

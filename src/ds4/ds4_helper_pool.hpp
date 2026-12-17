@@ -209,4 +209,16 @@ inline void plan_helper_interleaved(const std::vector<size_t>& avail_caps,
     }
 }
 
+// Tier accounting helpers: exclude static helper-owned trunk experts from CPU-lane/SSD totals
+// so `disk_gb` only reflects genuine CPU-lane experts not held in host RAM.
+inline int tier_cpu_experts(int n_exp, int n_vram, int n_helper_main) {
+    const int rem = n_exp - n_vram - n_helper_main;
+    return rem > 0 ? rem : 0;
+}
+
+inline double tier_disk_gb(int cpu_experts, int ram_experts, double cpu_blob) {
+    const int on_disk = cpu_experts - ram_experts;
+    return on_disk > 0 && cpu_blob > 0.0 ? (double) on_disk * cpu_blob / 1e9 : 0.0;
+}
+
 }  // namespace maya::ds4::hpool

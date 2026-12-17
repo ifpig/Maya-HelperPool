@@ -20,13 +20,15 @@ export DS4_HELPER_CHECK=1       # startup bit-exactness verification against CPU
 # export DS4_HELPER_ALLOW_DUP=1
 ```
 
-**Verified Hardware Benchmark** (`DeepSeek-V4.1-Flash-1214 UD-IQ3_S`, 1M FP4 KV, DSpark, `EPYC 7532` 256 GiB DDR4-2933 + `RTX 3080 20G` + `2x Tesla P40 24G` PCIe Gen3 x16, `0 Xid / 0 OOM`):
+**Initial Single-Run Screening Benchmark** (`DeepSeek-V4.1-Flash-1214 UD-IQ3_S`, 1M FP4 KV, DSpark, `EPYC 7532` 256 GiB DDR4-2933 + `RTX 3080 20G` + `2x Tesla P40 24G` PCIe Gen3 x16, `0 Xid / 0 OOM`):
 
-| Configuration | 65 tok Prefill / Decode | 2K Prefill / Decode | 8K Cold Prefill (TTFT) / Decode | CPU Lane % (65 tok) |
+> *Note: Numbers below are from an initial `N=1` synthetic cold-prompt screening run (`temperature=0.6`, 32–256 output tokens, `MAYA_DS4_SLOT_KEEP=0`). Repeated multi-run (`N>=5`, deterministic `temperature=0`) and long-context prefix-reuse benchmarks are in progress.*
+
+| Configuration | 65 tok Prefill / Decode (256t) | 2K Prefill / Decode (32t) | 8K Cold Prefill (TTFT) / Decode (128t) | CPU Lane % (65t / 8K) |
 | :--- | :---: | :---: | :---: | :---: |
-| 1x P40 Helper (`24.5 GB`) | `53.1` / `35.8 tok/s` | `188.9` / `39.2 tok/s` | `503.0 tok/s (16.2s)` / `34.0 tok/s` | `54.4%` |
-| **2x P40 Helper (`49 GB`) + `DRAFT=1`** | `59.2` / **`37.2 tok/s`** | `215.0` / **`41.2 tok/s`** | **`662.9 tok/s (12.3s, +31.8%)`** / **`38.3 tok/s (+12.5%)`** | **`40.6%`** (`0` CPU draft) |
-| 2x P40 (`48 GB`) + `PROMPT+F16+OVERLAP` | `61.5` / `36.6 tok/s` | **`228.2 (8.9s)`** / **`42.8 tok/s`** | `584.8 tok/s (13.9s)` / `37.4 tok/s` | `42.9%` |
+| 1x P40 Helper (`24.5 GB`) | `53.1` / `35.8 tok/s` | `188.9` / `39.2 tok/s` | `503.0 tok/s (16.2s)` / `34.0 tok/s` | `54.4%` / `1.5%` |
+| 2x P40 Helper (`49 GB`) + `DRAFT=1` | `59.2` / `37.2 tok/s` | `215.0` / `41.2 tok/s` | `662.9 tok/s (12.3s)` / `38.3 tok/s` | `40.6%` / `1.1%` (`0` CPU draft) |
+| 2x P40 (`48 GB`) + `PROMPT+F16+OVERLAP` (no `DRAFT`) | `61.5` / `36.6 tok/s` | `228.2 (8.9s)` / `42.8 tok/s` | `584.8 tok/s (13.9s)` / `37.4 tok/s` | `42.9%` / `1.2%` |
 
 ---
 

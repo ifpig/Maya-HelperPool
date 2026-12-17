@@ -110,10 +110,25 @@ static void test_interleaved_plan() {
     CHECK(h0_top40 == 20 && h1_top40 == 20, "strict round-robin interleaving across top 40");
 }
 
+static void test_tier_accounting() {
+    // 40 layers * 384 experts = 15360 total; 426 in lead VRAM; 2388 static trunk experts in helper pool; 12546 in RAM.
+    const int cpu_n = tier_cpu_experts(15360, 426, 2388);
+    CHECK(cpu_n == 12546, "tier_cpu_experts excludes helper-owned trunk experts");
+    const double disk0 = tier_disk_gb(cpu_n, 12546, 16.49e6);
+    CHECK(disk0 == 0.0, "disk_gb is 0 when all CPU-lane experts fit in RAM");
+    // Partial RAM fit still reports genuine on-disk bytes
+    const double disk_part = tier_disk_gb(cpu_n, 10000, 16.0e6);
+    CHECK(disk_part > 40.7 && disk_part < 40.8, "disk_gb reflects genuine uncovered CPU-lane experts");
+    // Clamps cleanly when n_vram + n_helper_main >= n_exp
+    CHECK(tier_cpu_experts(384, 200, 200) == 0, "tier_cpu_experts clamps at 0");
+    CHECK(tier_disk_gb(100, 120, 16.0e6) == 0.0, "tier_disk_gb clamps at 0");
+}
+
 int main() {
     test_parse_specs();
     test_parse_fail();
     test_interleaved_plan();
+    test_tier_accounting();
     if (g_fails == 0) {
         std::printf("ds4_helper_pool_test: ALL PASSED\n");
         return 0;

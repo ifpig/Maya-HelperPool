@@ -28970,21 +28970,30 @@ Model::Tiers Model::tiers() const {
     double cb = 0;
     for (const Layer& l : m.L) {
         if (l.mtp) continue;
+        int n_hp = 0;
+        if (!l.helper_dev.empty()) {
+            for (int e = 0; e < l.n_exp; ++e)
+                if (l.slot[(size_t) e] < 0 && l.helper_dev[(size_t) e] >= 0) ++n_hp;
+        } else if (!l.helper.empty()) {
+            for (int e = 0; e < l.n_exp; ++e)
+                if (l.slot[(size_t) e] < 0 && l.helper[(size_t) e] != nullptr) ++n_hp;
+        }
         t.vram += l.n_vram;
         t.vram_gb += (double) l.n_vram * (double) l.blob / 1e9;
-        t.cpu += l.n_exp - l.n_vram;
-        cb += (double) (l.n_exp - l.n_vram) * (double) l.blob;
+        const int n_cpu = hpool::tier_cpu_experts(l.n_exp, l.n_vram, n_hp);
+        t.cpu += n_cpu;
+        cb += (double) n_cpu * (double) l.blob;
     }
     t.cpu_blob = t.cpu > 0 ? cb / t.cpu : 0;
     // in RAM: the copies (copy_experts / the RAM tier); in place, the read-ahead's share of the page cache; not in
     // place (the experts copied whole into RAM): every CPU-lane expert
-    if (m.ram_held > 0) t.ram = m.ram_held;
+    if (m.ram_held > 0) t.ram = std::min(t.cpu, m.ram_held);
     else if (m.store) t.ram = 0;   // (the RAM store's, below)
     else if (m.file_experts) t.ram = t.cpu_blob > 0 ? (int) std::min<double>(t.cpu, (double) m.warm_bytes / t.cpu_blob) : 0;
     else t.ram = t.cpu;
     if (m.store) t.ram = (int) std::min<size_t>((size_t) t.cpu, (size_t) t.ram + m.store->held());
     t.ram_gb = t.ram * t.cpu_blob / 1e9;
-    t.disk_gb = std::max(0, t.cpu - t.ram) * t.cpu_blob / 1e9;
+    t.disk_gb = hpool::tier_disk_gb(t.cpu, t.ram, t.cpu_blob);
     return t;
 }
 

@@ -20,13 +20,15 @@ export DS4_HELPER_CHECK=1       # 启动时逐比特核验辅助卡输出一致�
 # export DS4_HELPER_ALLOW_DUP=1
 ```
 
-**真机三卡实测基准**（`DeepSeek-V4.1-Flash-1214 UD-IQ3_S`，1M FP4 KV，DSpark，`EPYC 7532` 256 GiB DDR4-2933 + `RTX 3080 20G` + `2x Tesla P40 24G` PCIe Gen3 x16，全程 `0 Xid / 0 OOM`）：
+**三卡单次初筛实测基准**（`DeepSeek-V4.1-Flash-1214 UD-IQ3_S`，1M FP4 KV，DSpark，`EPYC 7532` 256 GiB DDR4-2933 + `RTX 3080 20G` + `2x Tesla P40 24G` PCIe Gen3 x16，单窗口 `0 Xid / 0 OOM`）：
 
-| 配置 | 65 tok Prefill / Decode | 2K Prefill / Decode | 8K Cold Prefill (TTFT) / Decode | CPU Lane 占比 (65 tok) |
+> *说明：下表为基于 4 组脚本的**单次冷读初筛**结果（`N=1`、`temperature=0.6`、生成 32–256 token、`MAYA_DS4_SLOT_KEEP=0`），尚未包含重复统计与真实长上下文前缀复用负载；严格复测（`N≥5`、确定性采样与 200K 复用回放）正在进行中。*
+
+| 配置 | 65 tok Prefill / Decode (256t) | 2K Prefill / Decode (32t) | 8K Cold Prefill (TTFT) / Decode (128t) | CPU Lane 占比 (65t / 8K) |
 | :--- | :---: | :---: | :---: | :---: |
-| 单 P40 辅助卡 (`24.5 GB`) | `53.1` / `35.8 tok/s` | `188.9` / `39.2 tok/s` | `503.0 tok/s (16.2s)` / `34.0 tok/s` | `54.4%` |
-| **双 P40 辅助池 (`49 GB`) + `DRAFT=1`** | `59.2` / **`37.2 tok/s`** | `215.0` / **`41.2 tok/s`** | **`662.9 tok/s (12.3s, +31.8%)`** / **`38.3 tok/s (+12.5%)`** | **`40.6%`**（草稿 `0` CPU） |
-| 双 P40 (`48 GB`) + `PROMPT+F16+OVERLAP` | `61.5` / `36.6 tok/s` | **`228.2 (8.9s)`** / **`42.8 tok/s`** | `584.8 tok/s (13.9s)` / `37.4 tok/s` | `42.9%` |
+| 单 P40 辅助卡 (`24.5 GB`) | `53.1` / `35.8 tok/s` | `188.9` / `39.2 tok/s` | `503.0 tok/s (16.2s)` / `34.0 tok/s` | `54.4%` / `1.5%` |
+| 双 P40 辅助池 (`49 GB`) + `DRAFT=1` | `59.2` / `37.2 tok/s` | `215.0` / `41.2 tok/s` | `662.9 tok/s (12.3s)` / `38.3 tok/s` | `40.6%` / `1.1%`（草稿 `0` CPU） |
+| 双 P40 (`48 GB`) + `PROMPT+F16+OVERLAP`（无 `DRAFT`） | `61.5` / `36.6 tok/s` | `228.2 (8.9s)` / `42.8 tok/s` | `584.8 tok/s (13.9s)` / `37.4 tok/s` | `42.9%` / `1.2%` |
 
 ---
 

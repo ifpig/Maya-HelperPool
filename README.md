@@ -1,8 +1,34 @@
-> **Maya-HelperPool** — *Unofficial community fork of [Project Maya](https://github.com/mw00/project-maya), not affiliated with or endorsed by Peasant Smith / Project Maya.*
+> **Maya-HelperPool (`helperpool-v1.0.0`)** — *Unofficial community fork of [Project Maya](https://github.com/mw00/project-maya) (based on `v1.2.19`), not affiliated with or endorsed by Peasant Smith / Project Maya.*
 >
-> - **Goal:** Extend `maya-ds4` (DeepSeek-V4.1-Flash) with a multi-GPU Helper Expert Pool (`DS4_HELPER=1,2,...`) and multi-GPU read/offload distribution.
-> - **Pascal (`sm_61`) Helper GPU Support Matrix:** NVIDIA R580 driver + CUDA 12.x.
+> - **Key Additions:** Extends `maya-ds4` (DeepSeek-V4.1-Flash) from a single helper GPU to an **N-GPU Multi-Helper Expert Pool** (`DS4_HELPER=1,2,...`, `DS4_HELPER_GB=24.5,24.5,...`) with global hotness interleaved placement, per-helper fault isolation, GGUF DSpark draft offload (`DS4_HELPER_DRAFT=1`), bounded-VRAM tiled multi-helper prefill (`DS4_HELPER_PROMPT=1`), opt-in FP16 wire (`DS4_HELPER_PROMPT_F16=1`) and side-stream overlap (`DS4_HELPER_OVERLAP=1`), opt-in ablated slot-keep (`MAYA_DS4_SLOT_KEEP_ABLATE=1`), and per-request `reasoning_effort` telemetry in `serve/server.py`.
+> - **Pascal (`sm_61`) Helper GPU Support Matrix:** Verified on Linux with NVIDIA R580 driver + CUDA 12.x (`-DCMAKE_CUDA_ARCHITECTURES="61;86"`).
 > - **Licensing & Attribution:** Continues under the upstream [MIT License](LICENSE). The Qwen4 engine retains the Project Maya Attribution License 1.0: *Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya* (see [LICENSES.md](LICENSES.md)).
+
+### Maya-HelperPool Configuration & Benchmarks (`helperpool-v1.0.0`)
+
+```sh
+# Example: 1x RTX 3080 20G primary (--gpus 0) + 2x Tesla P40 24G helper pool (49 GB total)
+export DS4_HELPER=1,2
+export DS4_HELPER_GB=24.5,24.5
+export DS4_HELPER_RECENT=4
+export DS4_HELPER_DRAFT=1       # recommended on >=48 GB multi-helper pools (0 CPU draft picks)
+export DS4_FLOW_HELPER=1
+export DS4_HELPER_CHECK=1       # startup bit-exactness verification against CPU lane
+# Optional multi-helper in-place prefill tuning:
+# export DS4_HELPER_PROMPT=1 DS4_HELPER_PROMPT_F16=1 DS4_HELPER_OVERLAP=1 DS4_HELPER_PROMPT_TILE=2048
+# Optional test-only virtual multi-helper on a single physical GPU (do NOT use in production):
+# export DS4_HELPER_ALLOW_DUP=1
+```
+
+**Verified Hardware Benchmark** (`DeepSeek-V4.1-Flash-1214 UD-IQ3_S`, 1M FP4 KV, DSpark, `EPYC 7532` 256 GiB DDR4-2933 + `RTX 3080 20G` + `2x Tesla P40 24G` PCIe Gen3 x16, `0 Xid / 0 OOM`):
+
+| Configuration | 65 tok Prefill / Decode | 2K Prefill / Decode | 8K Cold Prefill (TTFT) / Decode | CPU Lane % (65 tok) |
+| :--- | :---: | :---: | :---: | :---: |
+| 1x P40 Helper (`24.5 GB`) | `53.1` / `35.8 tok/s` | `188.9` / `39.2 tok/s` | `503.0 tok/s (16.2s)` / `34.0 tok/s` | `54.4%` |
+| **2x P40 Helper (`49 GB`) + `DRAFT=1`** | `59.2` / **`37.2 tok/s`** | `215.0` / **`41.2 tok/s`** | **`662.9 tok/s (12.3s, +31.8%)`** / **`38.3 tok/s (+12.5%)`** | **`40.6%`** (`0` CPU draft) |
+| 2x P40 (`48 GB`) + `PROMPT+F16+OVERLAP` | `61.5` / `36.6 tok/s` | **`228.2 (8.9s)`** / **`42.8 tok/s`** | `584.8 tok/s (13.9s)` / `37.4 tok/s` | `42.9%` |
+
+---
 
 <p align="center">English | <a href="README.ja.md">日本語</a> | <a href="README.zh-CN.md">简体中文</a> | <a href="README.pt-BR.md">Português</a></p>
 

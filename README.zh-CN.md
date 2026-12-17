@@ -1,8 +1,34 @@
-> **Maya-HelperPool** —— [Project Maya](https://github.com/mw00/project-maya) 的非官方社区 Fork（*Unofficial community fork of Project Maya, not affiliated with or endorsed by Peasant Smith / Project Maya*）。
+> **Maya-HelperPool (`helperpool-v1.0.0`)** —— [Project Maya](https://github.com/mw00/project-maya) 的非官方社区 Fork（基于上游 `v1.2.19`，*Unofficial community fork of Project Maya, not affiliated with or endorsed by Peasant Smith / Project Maya*）。
 >
-> - **项目目标：** 为 `maya-ds4`（DeepSeek-V4.1-Flash）扩展多辅助卡专家池（`DS4_HELPER=1,2,...`）与多卡读入分流能力。
-> - **Pascal (`sm_61`) 辅助卡支持矩阵：** NVIDIA R580 驱动 + CUDA 12.x。
+> - **核心扩展：** 将 `maya-ds4`（DeepSeek-V4.1-Flash）由单辅助卡扩展为 **N 卡多辅助专家池**（`DS4_HELPER=1,2,...`、`DS4_HELPER_GB=24.5,24.5,...`），支持全局热度轮询均衡分配、单卡故障隔离与 CPU 降级接管、GGUF DSpark 草稿专家卸载（`DS4_HELPER_DRAFT=1`）、有界显存分块多辅助卡并行 Prefill（`DS4_HELPER_PROMPT=1`）、FP16 传输（`DS4_HELPER_PROMPT_F16=1`）与侧流重叠（`DS4_HELPER_OVERLAP=1`）、可选无审查跨会话 KV 槽复用（`MAYA_DS4_SLOT_KEEP_ABLATE=1`）及服务端思考强度遥测。
+> - **Pascal (`sm_61`) 辅助卡支持矩阵：** 已在 Linux + NVIDIA R580 驱动 + CUDA 12.x（`-DCMAKE_CUDA_ARCHITECTURES="61;86"`）实机验证通过。
 > - **开源协议与署名声明：** 延续上游 [MIT License](LICENSE)。Qwen4 引擎保留 Project Maya Attribution License 1.0 署名声明：*Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya*（详见 [LICENSES.md](LICENSES.md)）。
+
+### Maya-HelperPool 多辅助卡配置与实测基准（`helperpool-v1.0.0`）
+
+```sh
+# 示例：1x RTX 3080 20G 主卡 (--gpus 0) + 2x Tesla P40 24G 辅助专家池（合计 49 GB）
+export DS4_HELPER=1,2
+export DS4_HELPER_GB=24.5,24.5
+export DS4_HELPER_RECENT=4
+export DS4_HELPER_DRAFT=1       # 推荐在 >=48 GB 多辅助池开启（DSpark 草稿 0 次落 CPU）
+export DS4_FLOW_HELPER=1
+export DS4_HELPER_CHECK=1       # 启动时逐比特核验辅助卡输出一致性
+# 可选多辅助卡原地 Prefill 调优开关：
+# export DS4_HELPER_PROMPT=1 DS4_HELPER_PROMPT_F16=1 DS4_HELPER_OVERLAP=1 DS4_HELPER_PROMPT_TILE=2048
+# 仅限单卡开发测试的虚拟多卡模式（切勿用于生产）：
+# export DS4_HELPER_ALLOW_DUP=1
+```
+
+**真机三卡实测基准**（`DeepSeek-V4.1-Flash-1214 UD-IQ3_S`，1M FP4 KV，DSpark，`EPYC 7532` 256 GiB DDR4-2933 + `RTX 3080 20G` + `2x Tesla P40 24G` PCIe Gen3 x16，全程 `0 Xid / 0 OOM`）：
+
+| 配置 | 65 tok Prefill / Decode | 2K Prefill / Decode | 8K Cold Prefill (TTFT) / Decode | CPU Lane 占比 (65 tok) |
+| :--- | :---: | :---: | :---: | :---: |
+| 单 P40 辅助卡 (`24.5 GB`) | `53.1` / `35.8 tok/s` | `188.9` / `39.2 tok/s` | `503.0 tok/s (16.2s)` / `34.0 tok/s` | `54.4%` |
+| **双 P40 辅助池 (`49 GB`) + `DRAFT=1`** | `59.2` / **`37.2 tok/s`** | `215.0` / **`41.2 tok/s`** | **`662.9 tok/s (12.3s, +31.8%)`** / **`38.3 tok/s (+12.5%)`** | **`40.6%`**（草稿 `0` CPU） |
+| 双 P40 (`48 GB`) + `PROMPT+F16+OVERLAP` | `61.5` / `36.6 tok/s` | **`228.2 (8.9s)`** / **`42.8 tok/s`** | `584.8 tok/s (13.9s)` / `37.4 tok/s` | `42.9%` |
+
+---
 
 <p align="center"><a href="README.md">English</a> | <a href="README.ja.md">日本語</a> | 简体中文 | <a href="README.pt-BR.md">Português</a></p>
 

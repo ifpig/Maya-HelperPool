@@ -26,17 +26,19 @@ export DS4_HELPER_PROMPT_MAX_T=4096
 # export DS4_HELPER_ALLOW_DUP=1
 ```
 
-**Deterministic Multi-Run Benchmarks** (`DeepSeek-V4.1-Flash-1214 UD-IQ3_S`, 1M FP4 KV, DSpark, `EPYC 7532` 256 GiB DDR4-2933 + `RTX 3080 20G` + `2x Tesla P40 24G` PCIe Gen3 x16, `N=5` medians per case, verbatim identical prompts, `temperature=0, top_p=1, seed=42`, `max_tokens=256`, `disk_gb=0.0`, `0 Xid / 0 OOM`):
+**T9 Window Candidate Benchmarks** (`DeepSeek-V4.1-Flash-1214 UD-IQ3_S`, 1M FP4 KV, DSpark, `EPYC 7532` 256 GiB DDR4-2933 + `RTX 3080 20G` + `2x Tesla P40 24G` PCIe Gen3 x16, `N=5` medians per case, verbatim identical prompts, `temperature=0, top_p=1, seed=42`, `max_tokens=256`, `disk_gb=0.0`, `0 Xid / 0 OOM`; **gate verified; R4-1/R4-2 ABBA did not confirm 32T or CUM=0.50 — not adopted; recommended fallback: explicit 28T + CUM=0.35; 24h soak pending**):
 
-> *Highlights: (1) Adding a second P40 improves decode throughput across tested cases (`+9.4%` to `+17.0%`). (2) Same-GB `N=10` ABBA testing shows `DRAFT=0` and `DRAFT=1` achieve statistically tied end-to-end decode, while `DRAFT=0` frees ~7.4 GB of trunk expert slots and cuts `helper_ms` by ~2.2 pp (`~1.0%` vs `~3.2%`). (3) Gating `DS4_HELPER_PROMPT=1 + F16 + OVERLAP` with `MIN_T=384, MAX_T=4096` captures `+19.5%` on `cold_2k` and `+9.2%` on `200K suffix (~3K new)` with `0%` regression on `cold_8k` and `200K` cold builds (`169.5s` vs `169.1s`). (4) 30-prompt logprobs regression confirms minimal distribution shift on identical prefixes (mean symmetric KL `0.0043–0.0050`, JS `0.0011–0.0012`).*
+> *Highlights: (1) Adding a second P40 improves decode throughput across tested cases (`+9.4%` to `+17.0%`). (2) Same-GB `N=10` ABBA testing shows `DRAFT=0` and `DRAFT=1` achieve statistically tied end-to-end decode, while `DRAFT=0` frees ~7.4 GB of trunk expert slots and cuts `helper_ms` by ~2.2 pp (`~1.0%` vs `~3.2%`). (3) Gating `DS4_HELPER_PROMPT=1 + F16 + OVERLAP` with `MIN_T=384, MAX_T=4096` captures `+19.5%` on `cold_2k` and `+9.2%` on `200K suffix (~3K new)`; the gate is verified. The claimed `cold_8k +13.12%` was not attributable to 32T, and **R4-1 rejected 32T** (`cold_8k −6.62%`, CI `[-13.84,−0.03]` vs 28T; short-only gain `+3.40%`); **R4-2 rejected CUM=0.50** (`suffix Decode −0.72%`, CI `[-5.02,+2.46]`) → recommended fallback: explicit 28T + CUM=0.35. (4) The original top-1 ≥99% quality gate was not met (position Top-1 `67.46% / 64.29%`); the alternative Top-5 truncated-prefix distribution criterion passes (symmetric KL `0.0043–0.0050` ≤0.01, JS `0.0011–0.0012` ≤0.002, common-prefix positions ≥900) — not a claim of verbatim losslessness.*
 
 | Configuration | `short_65` Eff Prefill / Decode | `cold_2k` Eff Prefill / Decode | `cold_8k` Eff Prefill / Decode | `200K cold build` (N=1) | `200K suffix (~3K new)` Eff Prefill / Decode |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | 1x P40 Helper (`24.5 GB`, `PROMPT=0`) | `51.5` / `31.6 tok/s` | `265.5` / `33.8 tok/s` | `778.9` / `32.3 tok/s` | `169.2 s` | `292.1` / `30.9 tok/s` |
 | 2x P40 (`49 GB`, `D0`, `28T`, `PROMPT=0`) | `63.3` / `35.6 tok/s` | `270.9` / `33.6* tok/s` | `684.6` / `35.6 tok/s` | `169.1 s` | `302.0` / `34.4 tok/s` |
-| **2x P40 (`49 GB`, `D0`, `32T`, `CUM=0.50`, `PROMPT[384..4096]`)** | **`65.9`** / `35.8 tok/s` | **`323.7`** / **`34.4 tok/s`** | **`774.4`** / `35.6 tok/s` | **`169.5 s`** | **`329.9`** / **`35.8 tok/s`** |
+| **2x P40 (`49 GB`, `D0`, `32T`, `CUM=0.50`, `PROMPT[384..4096]`) — T9 window candidate; 32T/CUM=0.50 NOT ADOPTED by R4-1/R4-2** | **`65.9`** / `35.8 tok/s` | **`323.7`** / **`34.4 tok/s`** | **`774.4`** / `35.6 tok/s` (not attributed to 32T) | **`169.5 s`** (gate smoke N=1) | **`329.9`** / **`35.8 tok/s`** |
 
 *\*Clean median excluding 2 Engram cold-disk outliers (`n=3`; all-5 median `32.0 tok/s`).*
+
+*T9 is a window-level candidate result: gate `MIN_T/MAX_T` verified. R4-1 rejected explicit 32T (`cold_8k −6.62%`, CI `[-13.84,−0.03]`; only `short_65` eff `+3.40%`), and R4-2 rejected CUM=0.50 (`suffix Decode −0.72%`, CI `[-5.02,+2.46]`); recommended fallback is explicit 28T + CUM=0.35 (+ the proven gate). `cold_8k` 32T numbers are not attributed to 32T. The 24h soak is deferred until performance sign-off and final config lock. Original top-1 ≥99% quality gate not met; alternative Top-5 truncated-prefix KL/JS criterion used (see above).*
 
 ---
 

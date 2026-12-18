@@ -1997,6 +1997,12 @@ struct Model::Impl {
     // DS4_HELPER_OVERLAP=1 (opt-in): overlap lead D2H staging on d.st2 with routing/shared expert so helpers start earlier.
     bool hp_overlap = hp_want && ds4_env("DS4_HELPER_OVERLAP") != nullptr &&
                       std::atoi(ds4_env("DS4_HELPER_OVERLAP")) != 0;
+    // DS4_HELPER_PROMPT_MAX_T=<N> / DS4_HELPER_PROMPT_MIN_T=<N> (opt-in, default 0 = off):
+    // gate in-place helper prefill by the request's new-token count (prompt_tokens - reused), falling back to FLOW
+    // outside [min_t, max_t] so 512..4K / 200K-suffix get helper speedup while >=6K / 200K cold builds stay on FLOW.
+    int hp_max_t = ds4_env("DS4_HELPER_PROMPT_MAX_T") ? std::max(0, std::atoi(ds4_env("DS4_HELPER_PROMPT_MAX_T"))) : 0;
+    int hp_min_t = ds4_env("DS4_HELPER_PROMPT_MIN_T") ? std::max(0, std::atoi(ds4_env("DS4_HELPER_PROMPT_MIN_T"))) : 0;
+    bool hp_run_on = false;   // per-forward_chunks gate synchronized between plan_streams() and hp_layer_ok()
     // DS4_HELPER_DIRECT=1 (opt-in): in decode, when a layer has 0 CPU-lane experts (every expert in lead VRAM or
     // helper pool), wait directly on helper_flags and read helper_res on the lead GPU, skipping the CPU bounce.
     bool hd_want = ds4_env("DS4_HELPER_DIRECT") != nullptr && std::atoi(ds4_env("DS4_HELPER_DIRECT")) != 0;
@@ -2033,8 +2039,11 @@ struct Model::Impl {
         return hp_want && !helpers.empty() && helper_n > 0 && pk.gguf && !rh_lead && devs.size() == 1 &&
                !chunk_par() && !any_helper_dead();
     }
+    bool hp_prompt_tokens_ok(int new_tokens) const {
+        return hp_active() && hpool::helper_prompt_gate(new_tokens, hp_min_t, hp_max_t);
+    }
     bool hp_layer_ok(const Layer& L0, const Chunk& c) const {
-        return hp_active() && L0.hp_n > 0 && !L0.hp_bases.empty() && !L0.hp_vs_devs.empty() && !L0.mtp &&
+        return hp_run_on && hp_active() && L0.hp_n > 0 && !L0.hp_bases.empty() && !L0.hp_vs_devs.empty() && !L0.mtp &&
                L0.nm == 1 && L0.n_cls == 1 && !(c.acc64 != nullptr && chunk_par());
     }
     bool helper_direct_on(const Layer& l) const {
@@ -18045,8 +18054,9 @@ struct Model::Impl {
         hp.ready = true;
         for (size_t hi = 0; hi < helpers.size(); ++hi)
             std::fprintf(stderr,
-                         "ds4: helper[%zu] CUDA%d prompt path ready (tile %d, host_cap %d, %s%s%s, DS4_HELPER_PROMPT)\n",
-                         hi, helpers[hi].id, hp.C, hp.h_cap, helpers[hi].integrated ? "zero-copy unified" : "staged DMA",
+                         "ds4: helper[%zu] CUDA%d prompt path ready (tile %d, host_cap %d, min_T %d, max_T %d, %s%s%s, DS4_HELPER_PROMPT)\n",
+                         hi, helpers[hi].id, hp.C, hp.h_cap, hp_min_t, hp_max_t,
+                         helpers[hi].integrated ? "zero-copy unified" : "staged DMA",
                          hp_f16 ? ", FP16 wire" : "", hp_overlap ? ", overlap" : "");
         std::fflush(stderr);
         return true;
@@ -22130,8 +22140,7 @@ struct Model::Impl {
     }
 
     // the CPU lane's experts of every layer, in index order, and each expert's virtual slot (before a chunk)
-    void plan_streams() {
-        const bool hp_on = hp_active();
+    void plan_streams(bool hp_on) {
         for (Layer& l : L) {
             if (l.mtp || l.vs_pin == nullptr) continue;
             const bool use_hp = hp_on && l.hp_n > 0 && !l.hp_bases.empty() && !l.hp_vs_devs.empty() && l.nm == 1 && l.n_cls == 1;
@@ -24477,7 +24486,9 @@ struct Model::Impl {
         } else if (!borrow_begin(per, err))
             return false;
         const double trc_lent = now_ms();
-        plan_streams();
+        const int prompt_new_tokens = fp.ends.empty() ? n : fp.ends.back();
+        hp_run_on = hp_prompt_tokens_ok(prompt_new_tokens);
+        plan_streams(hp_run_on);
         // the states the layers keep on the way: feed_marks' restore points inside the run, then feed_mark's state
         // before the run's last row - a set of buffers each
         run.snap_pos.clear();

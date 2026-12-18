@@ -221,4 +221,17 @@ inline double tier_disk_gb(int cpu_experts, int ram_experts, double cpu_blob) {
     return on_disk > 0 && cpu_blob > 0.0 ? (double) on_disk * cpu_blob / 1e9 : 0.0;
 }
 
+// Per-request gating for DS4_HELPER_PROMPT based on the request's actual new-token count
+// (prompt_tokens - reused), NOT total context length.
+// - max_t <= 0 disables the upper bound (backward-compatible default).
+// - min_t <= 0 disables the lower bound (default).
+// - Returns false if min_t > max_t when both are enabled, or if new_tokens <= 0.
+inline bool helper_prompt_gate(int new_tokens, int min_t, int max_t) {
+    if (new_tokens <= 0) return false;
+    if (min_t > 0 && max_t > 0 && min_t > max_t) return false;
+    if (min_t > 0 && new_tokens < min_t) return false;
+    if (max_t > 0 && new_tokens > max_t) return false;
+    return true;
+}
+
 }  // namespace maya::ds4::hpool

@@ -124,11 +124,33 @@ static void test_tier_accounting() {
     CHECK(tier_disk_gb(100, 120, 16.0e6) == 0.0, "tier_disk_gb clamps at 0");
 }
 
+static void test_prompt_gate() {
+    // Default (min_t=0, max_t=0): allows any positive new_tokens
+    CHECK(helper_prompt_gate(256, 0, 0), "default gate allows 256");
+    CHECK(helper_prompt_gate(8192, 0, 0), "default gate allows 8192");
+    CHECK(!helper_prompt_gate(0, 0, 0), "gate rejects 0 tokens");
+    // MAX_T=4096 (typical dual-P40 crossover gate): allows <=4096, rejects >4096
+    CHECK(helper_prompt_gate(512, 0, 4096), "max_t=4096 allows 512");
+    CHECK(helper_prompt_gate(3050, 0, 4096), "max_t=4096 allows 200K-suffix 3050 new tokens");
+    CHECK(helper_prompt_gate(4096, 0, 4096), "max_t=4096 allows exact boundary 4096");
+    CHECK(!helper_prompt_gate(4097, 0, 4096), "max_t=4096 rejects 4097");
+    CHECK(!helper_prompt_gate(8192, 0, 4096), "max_t=4096 rejects cold 8K");
+    CHECK(!helper_prompt_gate(200478, 0, 4096), "max_t=4096 rejects cold 200K build");
+    // MIN_T=384, MAX_T=4096: skips tiny prompts too
+    CHECK(!helper_prompt_gate(256, 384, 4096), "min_t=384 skips 256");
+    CHECK(helper_prompt_gate(384, 384, 4096), "min_t=384 allows boundary 384");
+    CHECK(helper_prompt_gate(4096, 384, 4096), "min_t=384,max_t=4096 allows 4096");
+    CHECK(!helper_prompt_gate(6144, 384, 4096), "min_t=384,max_t=4096 rejects 6144");
+    // Invalid inverted bounds safely disable helper prompt
+    CHECK(!helper_prompt_gate(1024, 5000, 4096), "inverted min_t > max_t disables gate");
+}
+
 int main() {
     test_parse_specs();
     test_parse_fail();
     test_interleaved_plan();
     test_tier_accounting();
+    test_prompt_gate();
     if (g_fails == 0) {
         std::printf("ds4_helper_pool_test: ALL PASSED\n");
         return 0;

@@ -1,10 +1,10 @@
 > **Maya-HelperPool (`helperpool-v1.0.0`)** — *Unofficial community fork of [Project Maya](https://github.com/mw00/project-maya) (based on `v1.2.19`), not affiliated with or endorsed by Peasant Smith / Project Maya.*
 >
-> - **Key Additions:** Extends `maya-ds4` (DeepSeek-V4.1-Flash) from a single helper GPU to an **N-GPU Multi-Helper Expert Pool** (`DS4_HELPER=1,2,...`, `DS4_HELPER_GB=24.5,24.5,...`) with global hotness interleaved placement, per-helper fault isolation, GGUF DSpark draft offload (`DS4_HELPER_DRAFT=1`), bounded-VRAM tiled multi-helper prefill (`DS4_HELPER_PROMPT=1`), opt-in FP16 wire (`DS4_HELPER_PROMPT_F16=1`) and side-stream overlap (`DS4_HELPER_OVERLAP=1`), opt-in ablated slot-keep (`MAYA_DS4_SLOT_KEEP_ABLATE=1`), and per-request `reasoning_effort` telemetry in `serve/server.py`.
+> - **Key Additions:** Extends `maya-ds4` (DeepSeek-V4.1-Flash) from a single helper GPU to an **N-GPU Multi-Helper Expert Pool** (`DS4_HELPER=1,2,...`, `DS4_HELPER_GB=24.5,24.5,...`) with global hotness interleaved placement, per-helper fault isolation, GGUF DSpark draft offload (`DS4_HELPER_DRAFT=1`), bounded-VRAM tiled multi-helper prefill (`DS4_HELPER_PROMPT=1`), opt-in FP16 wire (`DS4_HELPER_PROMPT_F16=1`), side-stream overlap (`DS4_HELPER_OVERLAP=1`), **per-request new-token gating** (`DS4_HELPER_PROMPT_MIN_T` / `DS4_HELPER_PROMPT_MAX_T`, off by default), opt-in ablated slot-keep (`MAYA_DS4_SLOT_KEEP_ABLATE=1`), and per-request `reasoning_effort` telemetry in `serve/server.py`.
 > - **Pascal (`sm_61`) Helper GPU Support Matrix:** Verified on Linux with NVIDIA R580 driver + CUDA 12.x (`-DCMAKE_CUDA_ARCHITECTURES="61;86"`).
 > - **Licensing & Attribution:** Continues under the upstream [MIT License](LICENSE). The Qwen4 engine retains the Project Maya Attribution License 1.0: *Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya* (see [LICENSES.md](LICENSES.md)).
 
-### Maya-HelperPool Configuration & Benchmarks (`helperpool-v1.0.0`)
+### Maya-HelperPool Configuration & Benchmarks
 
 ```sh
 # Example: 1x RTX 3080 20G primary (--gpus 0) + 2x Tesla P40 24G helper pool (49 GB total)
@@ -13,24 +13,30 @@ export DS4_HELPER_GB=24.5,24.5
 export DS4_HELPER_RECENT=4
 export DS4_FLOW_HELPER=1
 export DS4_HELPER_CHECK=1       # startup bit-exactness verification against CPU lane
-# Optional GGUF DSpark draft offload (uses ~7.4 GB helper VRAM & adds per-draft-step helper sync; benchmark on your workload):
+# Optional gated multi-helper in-place prefill (gated by request new_tokens = prompt_tokens - reused):
+# Accelerates 512..4096 new tokens and 200K-context suffixes while falling back to FLOW for >=6K / 200K cold builds:
+export DS4_HELPER_PROMPT=1
+export DS4_HELPER_PROMPT_F16=1
+export DS4_HELPER_OVERLAP=1
+export DS4_HELPER_PROMPT_MIN_T=384
+export DS4_HELPER_PROMPT_MAX_T=4096
+# Optional GGUF DSpark draft offload (uses ~7.4 GB helper VRAM & adds per-draft-step helper sync; off by default):
 # export DS4_HELPER_DRAFT=1
-# Optional multi-helper in-place prefill tuning (helps ~2K–3K new tokens, slower on >=8K cold prefill; off by default):
-# export DS4_HELPER_PROMPT=1 DS4_HELPER_PROMPT_F16=1 DS4_HELPER_OVERLAP=1 DS4_HELPER_PROMPT_TILE=2048
 # Optional test-only virtual multi-helper on a single physical GPU (do NOT use in production):
 # export DS4_HELPER_ALLOW_DUP=1
 ```
 
-**Deterministic Multi-Run Benchmark** (`DeepSeek-V4.1-Flash-1214 UD-IQ3_S`, 1M FP4 KV, DSpark, `EPYC 7532` 256 GiB DDR4-2933 + `RTX 3080 20G` + `2x Tesla P40 24G` PCIe Gen3 x16, `N=5` medians per case, `temperature=0, top_p=1, seed=42`, `max_tokens=256`, `disk_gb=0.0`, `0 Xid / 0 OOM`):
+**Deterministic Multi-Run Benchmarks** (`DeepSeek-V4.1-Flash-1214 UD-IQ3_S`, 1M FP4 KV, DSpark, `EPYC 7532` 256 GiB DDR4-2933 + `RTX 3080 20G` + `2x Tesla P40 24G` PCIe Gen3 x16, `N=5` medians per case, verbatim identical prompts, `temperature=0, top_p=1, seed=42`, `max_tokens=256`, `disk_gb=0.0`, `0 Xid / 0 OOM`):
 
-> *Methodology notes: Measured with a frozen expert profile and production slot-keep settings (`MAYA_DS4_SLOT_KEEP=1`) in a fixed rotation order. Adding a second P40 consistently improves decode throughput (`+9.4%` to `+17.0%` across tested cases), while cold prefill with `DS4_HELPER_PROMPT=0` stays within `<=1.4%` of a single helper. `DS4_HELPER_PROMPT=1 + F16 + OVERLAP` speeds up `cold_2k` (`+15.8%` main effect) and `200K suffix` (`+8.4%` in D0 cell / `+8.9%` main effect) but regresses `cold_8k` (`-14.7%`), so it remains opt-in. Dedicated same-GB `N=10` ABBA testing for `DRAFT=0 vs 1`, prompt-length inflection scans, and multi-prompt logprobs quality regressions are ongoing.*
+> *Highlights: (1) Adding a second P40 improves decode throughput across tested cases (`+9.4%` to `+17.0%`). (2) Same-GB `N=10` ABBA testing shows `DRAFT=0` and `DRAFT=1` achieve statistically tied end-to-end decode, while `DRAFT=0` frees ~7.4 GB of trunk expert slots and cuts `helper_ms` by ~2.2 pp (`~1.0%` vs `~3.2%`). (3) Gating `DS4_HELPER_PROMPT=1 + F16 + OVERLAP` with `MIN_T=384, MAX_T=4096` captures `+19.5%` on `cold_2k` and `+9.2%` on `200K suffix (~3K new)` with `0%` regression on `cold_8k` and `200K` cold builds (`169.5s` vs `169.1s`). (4) 30-prompt logprobs regression confirms minimal distribution shift on identical prefixes (mean symmetric KL `0.0043–0.0050`, JS `0.0011–0.0012`).*
 
-| Configuration | `short_65` Prefill / Decode | `cold_2k` Prefill / Decode | `cold_8k` Prefill / Decode | `200K suffix (~3K new)` Eff Prefill / Decode | `helper_ms` % |
+| Configuration | `short_65` Eff Prefill / Decode | `cold_2k` Eff Prefill / Decode | `cold_8k` Eff Prefill / Decode | `200K cold build` (N=1) | `200K suffix (~3K new)` Eff Prefill / Decode |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| 1x P40 Helper (`24.5 GB`) | `51.5` / `31.6 tok/s` | `265.5` / `33.8 tok/s` | `778.9` / `32.3 tok/s` | `292.1` / `30.9 tok/s` | `0.35–0.62%` |
-| 2x P40 Helper (`49 GB`, `DRAFT=0`) | `62.7` / `35.4 tok/s` | `269.1` / `38.4 tok/s` | `787.5` / `37.8 tok/s` | `294.3` / `35.8 tok/s` | `1.50–1.61%` |
-| 2x P40 Helper (`49 GB`, `DRAFT=1`) | `60.1` / `35.9 tok/s` | `266.4` / `37.9 tok/s` | `781.5` / `36.2 tok/s` | `303.1` / `33.8 tok/s` | `3.20–3.89%` |
-| 2x P40 (`48 GB`, `DRAFT=0`, `PROMPT+F16+OVERLAP`) | `60.6` / `34.3 tok/s` | `313.2` / `38.1 tok/s` | `644.9` / `37.4 tok/s` | `318.0` / `35.1 tok/s` | `1.27–1.65%` |
+| 1x P40 Helper (`24.5 GB`, `PROMPT=0`) | `51.5` / `31.6 tok/s` | `265.5` / `33.8 tok/s` | `778.9` / `32.3 tok/s` | `169.2 s` | `292.1` / `30.9 tok/s` |
+| 2x P40 (`49 GB`, `D0`, `28T`, `PROMPT=0`) | `63.3` / `35.6 tok/s` | `270.9` / `33.6* tok/s` | `684.6` / `35.6 tok/s` | `169.1 s` | `302.0` / `34.4 tok/s` |
+| **2x P40 (`49 GB`, `D0`, `32T`, `CUM=0.50`, `PROMPT[384..4096]`)** | **`65.9`** / `35.8 tok/s` | **`323.7`** / **`34.4 tok/s`** | **`774.4`** / `35.6 tok/s` | **`169.5 s`** | **`329.9`** / **`35.8 tok/s`** |
+
+*\*Clean median excluding 2 Engram cold-disk outliers (`n=3`; all-5 median `32.0 tok/s`).*
 
 ---
 

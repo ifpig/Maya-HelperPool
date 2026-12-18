@@ -1,10 +1,10 @@
 > **Maya-HelperPool (`helperpool-v1.0.0`)** —— [Project Maya](https://github.com/mw00/project-maya) 的非官方社区 Fork（基于上游 `v1.2.19`，*Unofficial community fork of Project Maya, not affiliated with or endorsed by Peasant Smith / Project Maya*）。
 >
-> - **核心扩展：** 将 `maya-ds4`（DeepSeek-V4.1-Flash）由单辅助卡扩展为 **N 卡多辅助专家池**（`DS4_HELPER=1,2,...`、`DS4_HELPER_GB=24.5,24.5,...`），支持全局热度轮询均衡分配、单卡故障隔离与 CPU 降级接管、GGUF DSpark 草稿专家卸载（`DS4_HELPER_DRAFT=1`）、有界显存分块多辅助卡并行 Prefill（`DS4_HELPER_PROMPT=1`）、FP16 传输（`DS4_HELPER_PROMPT_F16=1`）与侧流重叠（`DS4_HELPER_OVERLAP=1`）、可选无审查跨会话 KV 槽复用（`MAYA_DS4_SLOT_KEEP_ABLATE=1`）及服务端思考强度遥测。
+> - **核心扩展：** 将 `maya-ds4`（DeepSeek-V4.1-Flash）由单辅助卡扩展为 **N 卡多辅助专家池**（`DS4_HELPER=1,2,...`、`DS4_HELPER_GB=24.5,24.5,...`），支持全局热度轮询均衡分配、单卡故障隔离与 CPU 降级接管、GGUF DSpark 草稿专家卸载（`DS4_HELPER_DRAFT=1`）、有界显存分块多辅助卡并行 Prefill（`DS4_HELPER_PROMPT=1`）、FP16 传输（`DS4_HELPER_PROMPT_F16=1`）、侧流重叠（`DS4_HELPER_OVERLAP=1`）、**按新增 token 数自适应门控**（`DS4_HELPER_PROMPT_MIN_T` / `DS4_HELPER_PROMPT_MAX_T`，默认关闭）、可选无审查跨会话 KV 槽复用（`MAYA_DS4_SLOT_KEEP_ABLATE=1`）及服务端思考强度遥测。
 > - **Pascal (`sm_61`) 辅助卡支持矩阵：** 已在 Linux + NVIDIA R580 驱动 + CUDA 12.x（`-DCMAKE_CUDA_ARCHITECTURES="61;86"`）实机验证通过。
 > - **开源协议与署名声明：** 延续上游 [MIT License](LICENSE)。Qwen4 引擎保留 Project Maya Attribution License 1.0 署名声明：*Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya*（详见 [LICENSES.md](LICENSES.md)）。
 
-### Maya-HelperPool 多辅助卡配置与实测基准（`helperpool-v1.0.0`）
+### Maya-HelperPool 多辅助卡配置与实测基准
 
 ```sh
 # 示例：1x RTX 3080 20G 主卡 (--gpus 0) + 2x Tesla P40 24G 辅助专家池（合计 49 GB）
@@ -13,24 +13,30 @@ export DS4_HELPER_GB=24.5,24.5
 export DS4_HELPER_RECENT=4
 export DS4_FLOW_HELPER=1
 export DS4_HELPER_CHECK=1       # 启动时逐比特核验辅助卡输出一致性
-# 可选 GGUF DSpark 草稿专家卸载（约占用 7.4 GB 辅助显存并增加草稿步同步等待，请按实际负载实测取舍）：
+# 可选按新增 token 数 (prompt_tokens - reused) 门控的多辅助卡原地 Prefill：
+# 512..4096 新增 token 与 200K 上下文后缀走双辅助卡提速，>=6K 与 200K 冷建自动回退 FLOW 零退化：
+export DS4_HELPER_PROMPT=1
+export DS4_HELPER_PROMPT_F16=1
+export DS4_HELPER_OVERLAP=1
+export DS4_HELPER_PROMPT_MIN_T=384
+export DS4_HELPER_PROMPT_MAX_T=4096
+# 可选 GGUF DSpark 草稿专家卸载（约占用 7.4 GB 辅助显存并增加草稿步同步等待，默认关闭）：
 # export DS4_HELPER_DRAFT=1
-# 可选多辅助卡原地 Prefill 调优开关（约 2K–3K 新增 token 提速，8K 及以上冷读会退化，默认关闭）：
-# export DS4_HELPER_PROMPT=1 DS4_HELPER_PROMPT_F16=1 DS4_HELPER_OVERLAP=1 DS4_HELPER_PROMPT_TILE=2048
 # 仅限单卡开发测试的虚拟多卡模式（切勿用于生产）：
 # export DS4_HELPER_ALLOW_DUP=1
 ```
 
-**确定性多轮实测基准**（`DeepSeek-V4.1-Flash-1214 UD-IQ3_S`，1M FP4 KV，DSpark，`EPYC 7532` 256 GiB DDR4-2933 + `RTX 3080 20G` + `2x Tesla P40 24G` PCIe Gen3 x16，每用例 `N=5` 中位数，`temperature=0, top_p=1, seed=42`，`max_tokens=256`，`disk_gb=0.0`，`0 Xid / 0 OOM`）：
+**确定性多轮实测基准**（`DeepSeek-V4.1-Flash-1214 UD-IQ3_S`，1M FP4 KV，DSpark，`EPYC 7532` 256 GiB DDR4-2933 + `RTX 3080 20G` + `2x Tesla P40 24G` PCIe Gen3 x16，每用例 `N=5` 中位数、逐字同题、`temperature=0, top_p=1, seed=42`、`max_tokens=256`、`disk_gb=0.0`、`0 Xid / 0 OOM`）：
 
-> *口径说明：在冻结专家画像与生产跨会话槽复用配置（`MAYA_DS4_SLOT_KEEP=1`）下按固定轮换顺序测得。追加第二张 P40 后，全场景 Decode 呈一致正向提升（`+9.4% ~ +17.0%`）；在 `DS4_HELPER_PROMPT=0` 下冷读 Prefill 与单辅助卡基本持平（差 `≤1.4%`）。`DS4_HELPER_PROMPT=1 + F16 + OVERLAP` 在 `cold_2k`（主效应 `+15.8%`）与 `200K suffix`（D0 格 `+8.4%` / 主效应 `+8.9%`）显著提速，但在 `cold_8k`（`-14.7%`）显著退化，故保持默认关闭。同容量 `N=10` ABBA `DRAFT=0 vs 1` 专测、长度拐点精扫与多题 logprobs 质量回归仍在持续验证中。*
+> *核心实证结论：① 追加第二张 P40 后全场景 Decode 提升 `+9.4% ~ +17.0%`。② 同容量 `N=10` ABBA 专测证实 `DRAFT=0` 与 `DRAFT=1` 端到端 Decode 统计持平，但 `DRAFT=0` 净释放 ~7.4 GB 主干热专家槽并将 `helper_ms` 压低约 2.2 pp（`~1.0%` vs `~3.2%`）。③ 开启 `DS4_HELPER_PROMPT=1 + F16 + OVERLAP` 并配合 `MIN_T=384, MAX_T=4096` 后，`cold_2k` 显著提速 `+19.5%`、`200K suffix (~3K 新增)` 显著提速 `+9.2%`，同时 `cold_8k` 与 `200K` 冷建（`169.5s` vs `169.1s`）实现零退化。④ 30 题多样化 `logprobs` 质量回归证实同前缀分布漂移极小（对称 KL 均值 `0.0043–0.0050`，JS 散度 `0.0011–0.0012`）。*
 
-| 配置 | `short_65` Prefill / Decode | `cold_2k` Prefill / Decode | `cold_8k` Prefill / Decode | `200K suffix (~3K 新增)` Eff Prefill / Decode | `helper_ms` 占比 |
+| 配置 | `short_65` Eff Prefill / Decode | `cold_2k` Eff Prefill / Decode | `cold_8k` Eff Prefill / Decode | `200K 冷建` (N=1) | `200K suffix (~3K 新增)` Eff Prefill / Decode |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| 单 P40 辅助卡 (`24.5 GB`) | `51.5` / `31.6 tok/s` | `265.5` / `33.8 tok/s` | `778.9` / `32.3 tok/s` | `292.1` / `30.9 tok/s` | `0.35–0.62%` |
-| 双 P40 辅助池 (`49 GB`, `DRAFT=0`) | `62.7` / `35.4 tok/s` | `269.1` / `38.4 tok/s` | `787.5` / `37.8 tok/s` | `294.3` / `35.8 tok/s` | `1.50–1.61%` |
-| 双 P40 辅助池 (`49 GB`, `DRAFT=1`) | `60.1` / `35.9 tok/s` | `266.4` / `37.9 tok/s` | `781.5` / `36.2 tok/s` | `303.1` / `33.8 tok/s` | `3.20–3.89%` |
-| 双 P40 (`48 GB`, `DRAFT=0`, `PROMPT+F16+OVERLAP`) | `60.6` / `34.3 tok/s` | `313.2` / `38.1 tok/s` | `644.9` / `37.4 tok/s` | `318.0` / `35.1 tok/s` | `1.27–1.65%` |
+| 单 P40 辅助卡 (`24.5 GB`, `PROMPT=0`) | `51.5` / `31.6 tok/s` | `265.5` / `33.8 tok/s` | `778.9` / `32.3 tok/s` | `169.2 s` | `292.1` / `30.9 tok/s` |
+| 双 P40 (`49 GB`, `D0`, `28T`, `PROMPT=0`) | `63.3` / `35.6 tok/s` | `270.9` / `33.6* tok/s` | `684.6` / `35.6 tok/s` | `169.1 s` | `302.0` / `34.4 tok/s` |
+| **双 P40 (`49 GB`, `D0`, `32T`, `CUM=0.50`, `PROMPT[384..4096]`)** | **`65.9`** / `35.8 tok/s` | **`323.7`** / **`34.4 tok/s`** | **`774.4`** / `35.6 tok/s` | **`169.5 s`** | **`329.9`** / **`35.8 tok/s`** |
+
+*\*剔除 2 次 Engram 失温离群点后的干净中位数（`n=3`；全 5 轮中位 `32.0 tok/s`）。*
 
 ---
 

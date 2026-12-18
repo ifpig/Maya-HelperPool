@@ -11,24 +11,26 @@
 export DS4_HELPER=1,2
 export DS4_HELPER_GB=24.5,24.5
 export DS4_HELPER_RECENT=4
-export DS4_HELPER_DRAFT=1       # recommended on >=48 GB multi-helper pools (0 CPU draft picks)
 export DS4_FLOW_HELPER=1
 export DS4_HELPER_CHECK=1       # startup bit-exactness verification against CPU lane
-# Optional multi-helper in-place prefill tuning:
+# Optional GGUF DSpark draft offload (uses ~7.4 GB helper VRAM & adds per-draft-step helper sync; benchmark on your workload):
+# export DS4_HELPER_DRAFT=1
+# Optional multi-helper in-place prefill tuning (helps ~2K–3K new tokens, slower on >=8K cold prefill; off by default):
 # export DS4_HELPER_PROMPT=1 DS4_HELPER_PROMPT_F16=1 DS4_HELPER_OVERLAP=1 DS4_HELPER_PROMPT_TILE=2048
 # Optional test-only virtual multi-helper on a single physical GPU (do NOT use in production):
 # export DS4_HELPER_ALLOW_DUP=1
 ```
 
-**Initial Single-Run Screening Benchmark** (`DeepSeek-V4.1-Flash-1214 UD-IQ3_S`, 1M FP4 KV, DSpark, `EPYC 7532` 256 GiB DDR4-2933 + `RTX 3080 20G` + `2x Tesla P40 24G` PCIe Gen3 x16, `0 Xid / 0 OOM`):
+**Deterministic Multi-Run Benchmark** (`DeepSeek-V4.1-Flash-1214 UD-IQ3_S`, 1M FP4 KV, DSpark, `EPYC 7532` 256 GiB DDR4-2933 + `RTX 3080 20G` + `2x Tesla P40 24G` PCIe Gen3 x16, `N=5` medians per case, `temperature=0, top_p=1, seed=42`, `max_tokens=256`, `disk_gb=0.0`, `0 Xid / 0 OOM`):
 
-> *Note: Numbers below are from an initial `N=1` synthetic cold-prompt screening run (`temperature=0.6`, 32–256 output tokens, `MAYA_DS4_SLOT_KEEP=0`). Repeated multi-run (`N>=5`, deterministic `temperature=0`) and long-context prefix-reuse benchmarks are in progress.*
+> *Methodology notes: Measured with a frozen expert profile and production slot-keep settings (`MAYA_DS4_SLOT_KEEP=1`) in a fixed rotation order. Adding a second P40 consistently improves decode throughput (`+9.4%` to `+17.0%` across tested cases), while cold prefill with `DS4_HELPER_PROMPT=0` stays within `<=1.4%` of a single helper. `DS4_HELPER_PROMPT=1 + F16 + OVERLAP` speeds up `cold_2k` (`+15.8%` main effect) and `200K suffix` (`+8.4%` in D0 cell / `+8.9%` main effect) but regresses `cold_8k` (`-14.7%`), so it remains opt-in. Dedicated same-GB `N=10` ABBA testing for `DRAFT=0 vs 1`, prompt-length inflection scans, and multi-prompt logprobs quality regressions are ongoing.*
 
-| Configuration | 65 tok Prefill / Decode (256t) | 2K Prefill / Decode (32t) | 8K Cold Prefill (TTFT) / Decode (128t) | CPU Lane % (65t / 8K) |
-| :--- | :---: | :---: | :---: | :---: |
-| 1x P40 Helper (`24.5 GB`) | `53.1` / `35.8 tok/s` | `188.9` / `39.2 tok/s` | `503.0 tok/s (16.2s)` / `34.0 tok/s` | `54.4%` / `1.5%` |
-| 2x P40 Helper (`49 GB`) + `DRAFT=1` | `59.2` / `37.2 tok/s` | `215.0` / `41.2 tok/s` | `662.9 tok/s (12.3s)` / `38.3 tok/s` | `40.6%` / `1.1%` (`0` CPU draft) |
-| 2x P40 (`48 GB`) + `PROMPT+F16+OVERLAP` (no `DRAFT`) | `61.5` / `36.6 tok/s` | `228.2 (8.9s)` / `42.8 tok/s` | `584.8 tok/s (13.9s)` / `37.4 tok/s` | `42.9%` / `1.2%` |
+| Configuration | `short_65` Prefill / Decode | `cold_2k` Prefill / Decode | `cold_8k` Prefill / Decode | `200K suffix (~3K new)` Eff Prefill / Decode | `helper_ms` % |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| 1x P40 Helper (`24.5 GB`) | `51.5` / `31.6 tok/s` | `265.5` / `33.8 tok/s` | `778.9` / `32.3 tok/s` | `292.1` / `30.9 tok/s` | `0.35–0.62%` |
+| 2x P40 Helper (`49 GB`, `DRAFT=0`) | `62.7` / `35.4 tok/s` | `269.1` / `38.4 tok/s` | `787.5` / `37.8 tok/s` | `294.3` / `35.8 tok/s` | `1.50–1.61%` |
+| 2x P40 Helper (`49 GB`, `DRAFT=1`) | `60.1` / `35.9 tok/s` | `266.4` / `37.9 tok/s` | `781.5` / `36.2 tok/s` | `303.1` / `33.8 tok/s` | `3.20–3.89%` |
+| 2x P40 (`48 GB`, `DRAFT=0`, `PROMPT+F16+OVERLAP`) | `60.6` / `34.3 tok/s` | `313.2` / `38.1 tok/s` | `644.9` / `37.4 tok/s` | `318.0` / `35.1 tok/s` | `1.27–1.65%` |
 
 ---
 

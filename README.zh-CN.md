@@ -11,24 +11,26 @@
 export DS4_HELPER=1,2
 export DS4_HELPER_GB=24.5,24.5
 export DS4_HELPER_RECENT=4
-export DS4_HELPER_DRAFT=1       # 推荐在 >=48 GB 多辅助池开启（DSpark 草稿 0 次落 CPU）
 export DS4_FLOW_HELPER=1
 export DS4_HELPER_CHECK=1       # 启动时逐比特核验辅助卡输出一致性
-# 可选多辅助卡原地 Prefill 调优开关：
+# 可选 GGUF DSpark 草稿专家卸载（约占用 7.4 GB 辅助显存并增加草稿步同步等待，请按实际负载实测取舍）：
+# export DS4_HELPER_DRAFT=1
+# 可选多辅助卡原地 Prefill 调优开关（约 2K–3K 新增 token 提速，8K 及以上冷读会退化，默认关闭）：
 # export DS4_HELPER_PROMPT=1 DS4_HELPER_PROMPT_F16=1 DS4_HELPER_OVERLAP=1 DS4_HELPER_PROMPT_TILE=2048
 # 仅限单卡开发测试的虚拟多卡模式（切勿用于生产）：
 # export DS4_HELPER_ALLOW_DUP=1
 ```
 
-**三卡单次初筛实测基准**（`DeepSeek-V4.1-Flash-1214 UD-IQ3_S`，1M FP4 KV，DSpark，`EPYC 7532` 256 GiB DDR4-2933 + `RTX 3080 20G` + `2x Tesla P40 24G` PCIe Gen3 x16，单窗口 `0 Xid / 0 OOM`）：
+**确定性多轮实测基准**（`DeepSeek-V4.1-Flash-1214 UD-IQ3_S`，1M FP4 KV，DSpark，`EPYC 7532` 256 GiB DDR4-2933 + `RTX 3080 20G` + `2x Tesla P40 24G` PCIe Gen3 x16，每用例 `N=5` 中位数，`temperature=0, top_p=1, seed=42`，`max_tokens=256`，`disk_gb=0.0`，`0 Xid / 0 OOM`）：
 
-> *说明：下表为基于 4 组脚本的**单次冷读初筛**结果（`N=1`、`temperature=0.6`、生成 32–256 token、`MAYA_DS4_SLOT_KEEP=0`），尚未包含重复统计与真实长上下文前缀复用负载；严格复测（`N≥5`、确定性采样与 200K 复用回放）正在进行中。*
+> *口径说明：在冻结专家画像与生产跨会话槽复用配置（`MAYA_DS4_SLOT_KEEP=1`）下按固定轮换顺序测得。追加第二张 P40 后，全场景 Decode 呈一致正向提升（`+9.4% ~ +17.0%`）；在 `DS4_HELPER_PROMPT=0` 下冷读 Prefill 与单辅助卡基本持平（差 `≤1.4%`）。`DS4_HELPER_PROMPT=1 + F16 + OVERLAP` 在 `cold_2k`（主效应 `+15.8%`）与 `200K suffix`（D0 格 `+8.4%` / 主效应 `+8.9%`）显著提速，但在 `cold_8k`（`-14.7%`）显著退化，故保持默认关闭。同容量 `N=10` ABBA `DRAFT=0 vs 1` 专测、长度拐点精扫与多题 logprobs 质量回归仍在持续验证中。*
 
-| 配置 | 65 tok Prefill / Decode (256t) | 2K Prefill / Decode (32t) | 8K Cold Prefill (TTFT) / Decode (128t) | CPU Lane 占比 (65t / 8K) |
-| :--- | :---: | :---: | :---: | :---: |
-| 单 P40 辅助卡 (`24.5 GB`) | `53.1` / `35.8 tok/s` | `188.9` / `39.2 tok/s` | `503.0 tok/s (16.2s)` / `34.0 tok/s` | `54.4%` / `1.5%` |
-| 双 P40 辅助池 (`49 GB`) + `DRAFT=1` | `59.2` / `37.2 tok/s` | `215.0` / `41.2 tok/s` | `662.9 tok/s (12.3s)` / `38.3 tok/s` | `40.6%` / `1.1%`（草稿 `0` CPU） |
-| 双 P40 (`48 GB`) + `PROMPT+F16+OVERLAP`（无 `DRAFT`） | `61.5` / `36.6 tok/s` | `228.2 (8.9s)` / `42.8 tok/s` | `584.8 tok/s (13.9s)` / `37.4 tok/s` | `42.9%` / `1.2%` |
+| 配置 | `short_65` Prefill / Decode | `cold_2k` Prefill / Decode | `cold_8k` Prefill / Decode | `200K suffix (~3K 新增)` Eff Prefill / Decode | `helper_ms` 占比 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| 单 P40 辅助卡 (`24.5 GB`) | `51.5` / `31.6 tok/s` | `265.5` / `33.8 tok/s` | `778.9` / `32.3 tok/s` | `292.1` / `30.9 tok/s` | `0.35–0.62%` |
+| 双 P40 辅助池 (`49 GB`, `DRAFT=0`) | `62.7` / `35.4 tok/s` | `269.1` / `38.4 tok/s` | `787.5` / `37.8 tok/s` | `294.3` / `35.8 tok/s` | `1.50–1.61%` |
+| 双 P40 辅助池 (`49 GB`, `DRAFT=1`) | `60.1` / `35.9 tok/s` | `266.4` / `37.9 tok/s` | `781.5` / `36.2 tok/s` | `303.1` / `33.8 tok/s` | `3.20–3.89%` |
+| 双 P40 (`48 GB`, `DRAFT=0`, `PROMPT+F16+OVERLAP`) | `60.6` / `34.3 tok/s` | `313.2` / `38.1 tok/s` | `644.9` / `37.4 tok/s` | `318.0` / `35.1 tok/s` | `1.27–1.65%` |
 
 ---
 

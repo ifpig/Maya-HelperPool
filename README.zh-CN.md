@@ -26,9 +26,9 @@ export DS4_HELPER_PROMPT_MAX_T=4096
 # export DS4_HELPER_ALLOW_DUP=1
 ```
 
-**T9 窗口级候选基准**（`DeepSeek-V4.1-Flash-1214 UD-IQ3_S`，1M FP4 KV，DSpark，`EPYC 7532` 256 GiB DDR4-2933 + `RTX 3080 20G` + `2x Tesla P40 24G` PCIe Gen3 x16，每用例 `N=5` 中位数、逐字同题、`temperature=0, top_p=1, seed=42`、`max_tokens=256`、`disk_gb=0.0`、`0 Xid / 0 OOM`；**门控已实证；R4-1/R4-2 ABBA 未证实 32T 或 CUM=0.50 → 不采纳；建议回退显式 28T + CUM=0.35；24h soak 推迟**）：
+**T9 窗口级候选基准**（`DeepSeek-V4.1-Flash-1214 UD-IQ3_S`，1M FP4 KV，DSpark，`EPYC 7532` 256 GiB DDR4-2933 + `RTX 3080 20G` + `2x Tesla P40 24G` PCIe Gen3 x16，每用例 `N=5` 中位数、逐字同题、`temperature=0, top_p=1, seed=42`、`max_tokens=256`、`disk_gb=0.0`、`0 Xid / 0 OOM`；**门控已实证；R4-1/R4-2 ABBA 未证实 32T 或 CUM=0.50 → 不采纳；已部署显式 28T + CUM=0.35；24h soak 推迟**）：
 
-> *核心实证结论：① 追加第二张 P40 后全场景 Decode 提升 `+9.4% ~ +17.0%`。② 同容量 `N=10` ABBA 专测证实 `DRAFT=0` 与 `DRAFT=1` 端到端 Decode 统计持平，但 `DRAFT=0` 净释放 ~7.4 GB 主干热专家槽并将 `helper_ms` 压低约 2.2 pp（`~1.0%` vs `~3.2%`）。③ 开启 `DS4_HELPER_PROMPT=1 + F16 + OVERLAP` 并配合 `MIN_T=384, MAX_T=4096` 后，`cold_2k` 显著提速 `+19.5%`、`200K suffix (~3K 新增)` 显著提速 `+9.2%`（门控已实证）；`cold_8k +13.12%` 不可归因 32T，**R4-1 否决 32T**（cold_8k −6.62%，CI `[-13.84,−0.03]`；仅 short_65 +3.40%），**R4-2 否决 CUM=0.50**（suffix Decode −0.72%，CI `[-5.02,+2.46]`）→ 建议回退显式 28T + CUM=0.35。④ 原 `top-1 ≥99%` 质量门槛未达（position Top-1 仅 `67.46% / 64.29%`）；改用同前缀 Top-5 截断分布替代口径通过（对称 KL `0.0043–0.0050` ≤0.01、JS `0.0011–0.0012` ≤0.002、共前缀位置 ≥900），不宣称整题逐字无损。*
+> *核心实证结论：① 追加第二张 P40 后全场景 Decode 提升 `+9.4% ~ +17.0%`。② 同容量 `N=10` ABBA 专测证实 `DRAFT=0` 与 `DRAFT=1` 端到端 Decode 统计持平，但 `DRAFT=0` 净释放 ~7.4 GB 主干热专家槽并将 `helper_ms` 压低约 2.2 pp（`~1.0%` vs `~3.2%`）。③ 开启 `DS4_HELPER_PROMPT=1 + F16 + OVERLAP` 并配合 `MIN_T=384, MAX_T=4096` 后，`cold_2k` 显著提速 `+19.5%`、`200K suffix (~3K 新增)` 显著提速 `+9.2%`（门控已实证）；`cold_8k +13.12%` 不可归因 32T，**R4-1 否决 32T**（cold_8k −6.62%，CI `[-13.84,−0.03]`；仅 short_65 +3.40%），**R4-2 否决 CUM=0.50**（suffix Decode −0.72%，CI `[-5.02,+2.46]`）→ 已部署显式 28T + CUM=0.35。④ 原 `top-1 ≥99%` 质量门槛未达（position Top-1 仅 `67.46% / 64.29%`）；改用同前缀 Top-5 截断分布替代口径通过（对称 KL `0.0043–0.0050` ≤0.01、JS `0.0011–0.0012` ≤0.002、共前缀位置 ≥900），不宣称整题逐字无损。*
 
 | 配置 | `short_65` Eff Prefill / Decode | `cold_2k` Eff Prefill / Decode | `cold_8k` Eff Prefill / Decode | `200K 冷建` (N=1) | `200K suffix (~3K 新增)` Eff Prefill / Decode |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -38,7 +38,7 @@ export DS4_HELPER_PROMPT_MAX_T=4096
 
 *\*剔除 2 次 Engram 失温离群点后的干净中位数（`n=3`；全 5 轮中位 `32.0 tok/s`）。*
 
-*T9 只作窗口级候选：门控 `MIN_T/MAX_T` 已实证。R4-1 否决显式 32T（`cold_8k −6.62%`，CI `[-13.84,−0.03]`；仅 `short_65` eff `+3.40%`）；R4-2 否决 CUM=0.50（`suffix Decode −0.72%`，CI `[-5.02,+2.46]`）；建议回退显式 28T + CUM=0.35（保留已证实的门控）。`cold_8k` 的 32T 数字不归因 32T；24h soak 等性能满意、锁定最终配置后再做。原 top-1 ≥99% 质量门槛未达，改用 Top-5 截断前缀 KL/JS 替代口径（见上）。*
+*T9 只作窗口级候选：门控 `MIN_T/MAX_T` 已实证。R4-1 否决显式 32T（`cold_8k −6.62%`，CI `[-13.84,−0.03]`；仅 `short_65` eff `+3.40%`）；R4-2 否决 CUM=0.50（`suffix Decode −0.72%`，CI `[-5.02,+2.46]`）；已部署显式 28T + CUM=0.35（保留已证实的门控）。`cold_8k` 的 32T 数字不归因 32T；24h soak 等性能满意、锁定最终配置后再做。原 top-1 ≥99% 质量门槛未达，改用 Top-5 截断前缀 KL/JS 替代口径（见上）。*
 
 ---
 

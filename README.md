@@ -1,44 +1,229 @@
-> **Maya-HelperPool (`helperpool-v1.0.0`)** — *Unofficial community fork of [Project Maya](https://github.com/mw00/project-maya) (based on `v1.2.19`), not affiliated with or endorsed by Peasant Smith / Project Maya.*
->
-> - **Key Additions:** Extends `maya-ds4` (DeepSeek-V4.1-Flash) from a single helper GPU to an **N-GPU Multi-Helper Expert Pool** (`DS4_HELPER=1,2,...`, `DS4_HELPER_GB=24.5,24.5,...`) with global hotness interleaved placement, per-helper fault isolation, GGUF DSpark draft offload (`DS4_HELPER_DRAFT=1`), bounded-VRAM tiled multi-helper prefill (`DS4_HELPER_PROMPT=1`), opt-in FP16 wire (`DS4_HELPER_PROMPT_F16=1`), side-stream overlap (`DS4_HELPER_OVERLAP=1`), **per-request new-token gating** (`DS4_HELPER_PROMPT_MIN_T` / `DS4_HELPER_PROMPT_MAX_T`, off by default), opt-in ablated slot-keep (`MAYA_DS4_SLOT_KEEP_ABLATE=1`), and per-request `reasoning_effort` telemetry in `serve/server.py`.
-> - **Pascal (`sm_61`) Helper GPU Support Matrix:** Verified on Linux with NVIDIA R580 driver + CUDA 12.x (`-DCMAKE_CUDA_ARCHITECTURES="61;86"`).
-> - **Licensing & Attribution:** Continues under the upstream [MIT License](LICENSE). The Qwen4 engine retains the Project Maya Attribution License 1.0: *Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya* (see [LICENSES.md](LICENSES.md)).
+**English** | [简体中文](README.zh-CN.md)
 
-### Maya-HelperPool Configuration & Benchmarks
+# Maya-HelperPool
+
+> **A cheap, large VRAM pool for 748B-class MoE models: one Ampere main card + N used Tesla P40 24G helper cards.**
+> An unofficial community fork of [Project Maya](https://github.com/mw00/project-maya) `v1.2.19` (`helperpool-v1.0.0`) that turns `maya-ds4` from "at most one helper GPU" into an **N-GPU multi-helper expert pool**. MIT License; not affiliated with or endorsed by the Project Maya authors.
+
+Measured on our host (`192.168.1.201`): `DeepSeek-V4.1-Flash-1214 UD-IQ3_S` (748B MoE, 1M context, Vision, DSpark) on an **RTX 3080 20G + 2× Tesla P40 24G** reaches **35–36 tok/s greedy decode** (~32 tok/s at the production default `temperature=1.0`), 2K prefill ~325 tok/s, 8K cold prefill ~780 tok/s (TTFT ~10.5 s), and 200K suffix ~325 tok/s — with **54%–61% of routed experts hitting GPU VRAM** and 0 Xid / 0 OOM. Below is the whole story: why it exists, what was measured, where the limits are, what tuning worked, and how to run it.
+
+**Contents**: 1. Origin · 2. Results with 0/1/2 P40s · 3. Upper and lower bounds · 4. Tuning history · 5. Final settings, code and performance · 6. Using it and tuning it for your hardware · 7. Discussion and PRs
+
+---
+
+## 1. Origin
+
+Maya-HelperPool was not designed first; a broken GPU forced it into existence:
+
+| Stage | Hardware | Workload | What happened |
+| :--- | :--- | :--- | :--- |
+| **V1.0** | Dual Xeon E5-2686 v4 · 128 GiB **DDR3-1600** · **one Tesla P40 24G** | Qwen4-35B-A3B (UD-IQ4_XS, llama.cpp) | Speed was fine, intelligence was not: it even got UTF-8 wrong. The owner decided to move to a real frontier-class local model: DeepSeek-V4.1-Flash. |
+| **V2.0** | EPYC 7532 32C/64T · 256 GiB DDR4-2933 ECC · **two RTX 3080 20G (modded turbo)** | DeepSeek-V4.1-Flash-1214 UD-IQ3_S (748B MoE, 1M context, Vision, DSpark) | Build cost ~¥20,027. During burn-in one 3080 failed (burning smell, dropped off the bus) and went to RMA; the repaired card was eventually refunded, leaving one 3080. |
+| **In between** | The surviving **RTX 3080 20G** + an idle **old P40 24G** | Plugged the P40 back in as Maya's built-in `DS4_HELPER=1` expert cache | A happy surprise: decode rose from ~31 to 35–40 tok/s and the P40 sat around 40°C. The P40 is slow at maths, but as cheap VRAM it is excellent. |
+| **V3.0 / this project** | 3080 20G + **2× Tesla P40 24G (one new turbo P40)** — 68 GiB VRAM total | Rewrote upstream `v1.2.19`'s single helper into an **N-helper expert pool** → **Maya-HelperPool** | A steady 35–36 tok/s greedy decode and 54%–61% expert VRAM hit rate. "One Ampere main card + several cheap P40 24Gs" turned out to be the best value path we found. |
+
+**Why is one main card + several P40s the best value?** An RTX 3080 20G keeps only ~425 expert slots (~7 GB) after attention, KV and buffers; about 85% of the model's 253.6 GB of host experts still has to be computed by the CPU from DDR4. A used Tesla P40 24G costs only about ¥1,000 each, yet two of them add **49 GiB** of VRAM — enough for **2,835 static experts plus 160 recent dynamic slots**. Measured **GPU expert hit rate is 54.4%–61.2%** (CPU lane takes only 38.8%–45.6% of routed expert picks during pure decode), lifting decode from the single-3080 **23–24.5 tok/s** to **35–36 tok/s**. At batch size 1, spending ¥3,800 on a second 3080 to split layers often leaves one GPU waiting half the time; a cheap P40 used as an expert-memory pool fills the missing resource instead: cheap capacity.
+
+**Goal of this project**: let anyone with "one modern main GPU + several cheap high-VRAM old cards (e.g. P40 24G)" turn Project Maya into a multi-helper expert pool and find their own best settings with reproducible measurements.
+
+> Timeline sources: the Antigravity conversations `7b25b030-a1e8-4768-9b83-0fdfcee23349` and `7a7d57ce-b00c-4858-ac30-10eec679bc25` (Dec 11–16, 2026), and the `V2.0` / `V3.0` reports. The owner's original complaint: "Qwen's intelligence is still too low; the gap to the official DeepSeek V4.1 is huge — it even gets UTF-8 wrong."
+
+## 2. Results: 0 / 1 / 2 P40s
+
+All numbers: `DeepSeek-V4.1-Flash-1214 UD-IQ3_S` (1M FP4 KV, DSpark, Vision, default uncensored LoRA); verbatim identical prompts per round; one same-length warm-up per case; `temperature=0, top_p=1, seed=42`; `max_tokens=256`; frozen read-only expert profile; fresh temporary KV slots per arm; `disk_gb=0`; 0 Xid / 0 OOM. Each cell is **effective prefill tok/s / decode tok/s**, medians.
+
+| Configuration | `short_65` | `cold_2k` | `cold_8k` | `200K suffix (~3K new)` |
+| :--- | :---: | :---: | :---: | :---: |
+| **Single RTX 3080 20G** (no helper at all, N=3) | 19.6 / **23.3** | 262.9 / **22.3** | 750.5 / **24.5** | 298.1 / **24.3** |
+| **+ 1× Tesla P40 24G helper** (24.5 GB, PROMPT=0, N=5) | 51.5 / **31.6** | 265.5 / **33.8** | 778.9 / **32.3** | 292.1 / **30.9** |
+| **+ 2× Tesla P40 24G helpers** (49 GB, D0, 28T, PROMPT=0, N=5) | 63.3 / **35.6** | 270.9 / **33.6*** | 684.6 / **35.6** | 302.0 / **34.4** |
+| **Final: +2×P40 + `PROMPT[384..4096]` + D0 + CHECK1 + 28T + CUM=.35** | 63.2 / **35.0–35.4** | **322–327** / **34.5–35.0** | ~780 / **35.0–35.7** | **313–330** / **34.7–35.0** |
+
+\* Clean median after removing two cold-Engram outliers (`n=3`); the all-5-round median is `32.0 tok/s`.
+
+- The **single-3080 row was measured for this README** (N=3, 2026-12-22 16:29–16:47 JST, all `DS4_HELPER*` unset); the others are N=5 medians from the `R2` / `T9` / `R4` windows (same model, prompts and protocol). Expect small state/Engram temperature differences between windows; look at the direction and magnitude.
+- **First P40 vs single 3080**: decode about **+27% to +52%** (suffix 24.3→30.9; 2K 22.3→33.8). **Second P40 vs one P40**: decode **+9.4% to +17.0%** (stage-2 N=5, four cases, identical prompts). Expert VRAM hit rate is ~45% with one P40 (CPU lane 54.4%) and 54%–61% with two P40s.
+- **8K cold prefill** is 750–780 tok/s in all three configurations: it is limited by the 3080's one H2D link (§3.2), so adding a P40 does not speed up very long cold reads. The **2K / suffix** prefill gains come from the `PROMPT` gate (letting the P40 compute its own static VRAM experts for 384..4096 new tokens): `cold_2k` 270.9→322–327, `suffix` 302→313–330.
+- 200K cold build takes ~**169.5 s** (N=1 smoke, T9 window); `suffix` always has `reused=199966` (~3,050 new tokens).
+- With the production default sampling `temperature=1.0` (R5-1-Warm warmed baseline, N=10): suffix **31.90**, cold_2k **31.95** tok/s. Everything in the table above is greedy `temp=0`.
+
+## 3. Upper and lower bounds of this machine
+
+Hardware: `EPYC 7532` (32C/64T, 8-channel DDR4-2933, 256 GiB, measured read-only peak **139.71 GB/s** at 28T) + `RTX 3080 20G` (H2D 25.44 GB/s) + `2× Tesla P40 24G` (13.10 GB/s each). Three concurrent H2D streams measured **51.97 GB/s** (51.50–52.36); concurrent 3080 was 25.80, not squeezed.
+
+### 3.1 Decode: at a DDR4-bandwidth plateau
+
+The exact accounting from one real 200K pure-decode request in `engine.log` (1,457 tokens / 41.394 s = 35.20 tok/s, CPU lane 45.6%):
+
+- ~458,160 trunk routed picks plus 20,250 DSpark drafter-expert picks → 478,410 picks; ~218,155 hit the CPU lane → **~149.7 CPU-lane picks per produced token**;
+- same-expert merging within a verify window (5%–10%) leaves **~135–142 unique experts × 16.60 MB = 2.24–2.36 GB/tok** streamed from DDR4;
+- at 35.20 tok/s the **time-averaged DDR4 expert traffic is 79–83 GB/s — only 57%–60% of the 28T peak of 139.71 GB/s** (instantaneous traffic during active CPU-lane phases does hit the wall; the remaining ~35%–40% of wall time is the 43-layer serial schedule/tail waves, non-MoE GPU phases, and wasted rejected drafts).
+
+Therefore:
+
+- **Theoretical ceiling (100% DDR4 utilization, no bubbles)**: `139.71 / 2.24–2.36 ≈ 59–62 tok/s`, i.e. **~60 tok/s**.
+- **Measured plateau**: **35–36 tok/s** (~57–60% of the ceiling). R5 tried seven zero-code candidates; none passed the primary gate. This is the reproducible plateau.
+- **Lower bound (no helper)**: single 3080 = **23–24.5 tok/s**; one P40 = **31–34**; two P40s = **35–36**.
+
+### 3.2 Prefill: 8K cold reads sit on the 3080's single H2D wall
+
+- For cold 8K (and 200K cold build), 253.6 GB of host expert weights must cross the **3080's 25.44 GB/s** H2D link: **9.97 s + ~0.52 s fixed = 10.49 s**, an eff_prefill ceiling of `8192 / 10.49 ≈ 781 tok/s`. Measured 774–780 — **~99% of that ceiling** (the gate falls back to FLOW above 4096 new tokens, so the P40s sit out).
+- With the `DS4_HELPER_PROMPT` gate (`MIN_T=384, MAX_T=4096`), the P40s compute the 2,835 experts sitting in their own VRAM: `cold_2k` 270.9→322–327 (**+19.5%**), `200K suffix` 302→313–330 (**+9.2%**), TTFT 7.57→6.3 s and 10.59→9.24–9.74 s. Without the gate, 8K drops from 780 to 620–690 and the 200K cold build goes from 169 s to 240 s — `MAX_T=4096` is mandatory.
+- **The other theoretical upper bound**: let the P40s also read host experts for prefill (R3-5 Path B-lite). Three-way concurrent H2D passed at 51.97 GB/s, but with real IQ3_S weights and 8K average (128 rows/expert) a P40 (sm_61, no Tensor Core) delivers only **3.30 TFLOPS / 5.54 GB/s**, below the 6.0 reference; a layer-split model comes out at **7.99 s / −23.9%**, short of the 25% go/no-go line. Per our pre-registered rule: **not funded, no engine code written**. If it had passed, the ceiling would be ~7.99 s (−23.9%); that is a model, not the current implementation.
+- **Worst-case baselines**: 200K cold build ~169.5 s (N=1); 8K TTFT ~10.5 s; 200K suffix TTFT ~9.2–9.7 s, decode ~35.
+
+### 3.3 Ceiling, measured plateau and floor in one table
+
+| Metric | Theoretical ceiling (ideal) | Final measured | Single 3080 measured (floor) |
+| :--- | :---: | :---: | :---: |
+| Greedy decode | **~60 tok/s** (DDR4 at 100%) | **35–36 tok/s** | 23–24.5 tok/s |
+| 8K cold prefill | **~781 tok/s** (one H2D link for 253.6 GB) | **~780 tok/s** (99% of the wall) | 750.5 tok/s |
+| 2K prefill (gated) | — | **~322–327 tok/s** | 262.9 tok/s |
+| 200K suffix (gated) | — | **~313–330 tok/s** | 298.1 tok/s |
+
+> In one sentence: **8K prefill is essentially at the wall; decode reaches ~60% of its theoretical ceiling, and the missing 40% is scheduling/tail-wave/non-MoE serial bubbles — the seven zero-code switches R5 tried could not close it. A further big jump needs kernel/scheduler work or more VRAM/faster main GPU, not another small env switch.**
+
+## 4. Tuning history: idea → how it was tested → result → adopted?
+
+> Discipline: verbatim identical prompts; one same-length warm-up per case; `temperature=0, top_p=1, seed=42`, `max_tokens=256`; `N≥5` (decisive N=10 independent-prompt ABBA); report the 95% CI, not just point estimates; monitor VRAM/temperature/Xid/OOM throughout. Entries marked * are N=5 screens.
+
+| # | Idea | How it was tested | Measured result | Adopted? Why |
+| :---: | :--- | :--- | :--- | :--- |
+| 1 | **N-helper pool (second P40)** | Stage 2: N=5, identical prompts, 1 P40 vs 2 P40, D0 | Decode **+9.4% ~ +17.0%**; GPU expert hit rate rises to 54%–61% | **Adopted.** About ¥1,000 for a 24G expert pool — the largest single gain in the whole tuning story |
+| 2 | **DSpark draft-expert offload D1 → D0** | R2-1: same 24.5 GB, N=10 ABBA | Decode statistically tied; D0 frees **447 trunk experts ≈ 7.4 GB** and cuts `helper_ms` ~3.2%→~1.0% | **Adopted D0 + `DS4_HELPER_CHECK=1`**; D1 remains optional |
+| 3 | **Adaptive PROMPT gate + F16 + OVERLAP** (by new tokens) | R2-2: 10 `new_tokens` steps, N=5; T9 N=5 | 512..4096 **+4.7% ~ +32.9%**; 6144 −9.14%, 8192 −15.67%; T9 `cold_2k` +19.5%, suffix +9.2%, TTFT −16.3% / −8.45%; >4096 falls back | **Adopted `MIN_T=384, MAX_T=4096`.** Without the gate, 8K/200K cold builds regress |
+| 4 | **CPU threads / pinning: 28T vs 31T/32T/SMT** | Phase3A memory-read bandwidth curve; R4-1 N=10 ABBA (explicit 32 physical cores); R5-2B N=10 (31T) | Read-only peak 28T 139.71, 32T 144.70 GB/s (only +3.6%); R4-1 **32T cold_8k −6.62% CI[−13.84,−0.03]**, only short_65 eff +3.40%; 31T decode point estimates all negative, suffix `engram_ms` +16.81% significant | **Adopted 28T pinned to 28 physical cores** (leave 4 cores for the system); 32T/31T rejected |
+| 5 | **`MAYA_DS4_DSPARK_CUM` .50 vs .35** | Phase3A screen (first-block B0 slow-state drift); R4-2 isolated ABBA N=10 | suffix decode **−0.72% CI[−5.02,+2.46]** | **Keep `.35`**; the earlier +5.57% did not reproduce |
+| 6 | **`--dspark-conf` 0.35 vs default 0.50** (both with SAMPLE=1) | R5-1B: N=10, temp=1.0 | suffix **−8.44% CI[−18.31,−3.63]** | **Not adopted**; keep default 0.50 |
+| 7 | **`DS4_DSPARK_SAMPLE=1`** (real temp 1.0 sampling) | R5-1A N=10; R5-1-Warm N=10 (all-task prewarm) | 1A mixed cold-page +11.99% CI[−6.12,+29.02]; after warm pages **+0.31% CI[−2.88%,+6.33%]**; acceptance +4.59 pp significant but offered −7.67% | **Not adopted.** Higher acceptance ≠ faster end to end |
+| 8 | **`MAYA_DS4_DRAFT_COST=1`** (cost-adaptive window) | R5-3: N=10, temp=1.0, `CUM` unset, per-band warm-up | suffix **+3.35% CI[−3.35%,+8.69]**; cold2k +3.40% CI[−0.32,+7.72]; acceptance significantly higher | **Not adopted**; keep the stateless fixed `.35` |
+| 9 | **CPU-lane `LANE_WAVE=1` + `LANE_XQ=1`** | R5-2A N=10; `DS4_CPU_FLOW_CHECK=1` 0 differed | suffix **−0.99% CI[−9.73,+7.98]**; cold2k **+4.65% CI[+0.59,+7.10]** significant | **Not adopted** (primary missed; cold2k note for later) |
+| 10 | **Same-bit decode fusion switches** (3 bundled groups A/B/C) | Phase3A: N=5, groups tested as bundles | No significant positive result; G_C `short_65` point estimate 27.3 vs 36.9 (−26%); `ROUTER_BF16` found 0 BF16 routers | **Not adopted** (bundles, not per-flag) |
+| 11 | **P40s join host-expert prefill** (R3-5 Path B-lite) | R4-6: M1 concurrent H2D; M2 real IQ3_S expert GEMM (layer39, 384 experts); M3 layer model | M1 51.97 GB/s PASS; M2 only **3.30 TFLOPS / 5.54 GB/s** at r=128 (<6.0); M3 **7.99 s / −23.9%** (<25%) | **Not funded** (no engine code); not "forever impossible" |
+| 12 | **CUDA Graphs** | Feasibility: needs 500–700 MiB free; 3080 has 358 MiB; ROUTER_BF16 saves 0 | Not benchmarked | **Deferred** (would need 30–45 fewer 3080 experts; net gain unknown) |
+| 13 | **Flow read-ahead knobs** (SPEC_Q / SPEC_WASTE / SETTLE_MS) | R3-6, untested | — | **Deferred** (lowest priority) |
+| 14 | **slot / prefix / parallel>1 / HELPER_DIRECT / prompt-scratch sharing / YOCO_KEEP** | Untested or code-level assessment only | — | **Future** (needs code / not single-user path) |
+
+- **Quality (R2-4)**: 30 prompts, `temperature=0, seed=42, max_tokens=64`, `top_logprobs=5`. Same-prefix Top-5 truncated symmetric **KL 0.00426–0.00498**, **JS 0.00105–0.00122** (thresholds ≤0.01 / ≤0.002), ~951–1,016 common-prefix positions → passes the **alternative distribution criterion**. The **original top-1 ≥99% gate was not met** (positional Top-1 67.46% / 64.29%, whole-answer exact 8/30 and 6/30); we do not claim verbatim losslessness, and KL covers only the Top-5 truncation.
+- Note: with `MAYA_DS4_LANE_PARITY=0` the CPU lane and GPU sum in different orders, so **greedy outputs are not guaranteed verbatim-identical across cold starts** (documented upstream; seen in R2-4 and the R5 greedy sanity). This is not caused by `SAMPLE=1`.
+
+## 5. Final settings, code and performance
+
+### 5.1 Final settings (deployed 2026-12-19, sealed 2026-12-22, `helperpool-v1.0.0`)
 
 ```sh
-# Example: 1x RTX 3080 20G primary (--gpus 0) + 2x Tesla P40 24G helper pool (49 GB total)
+# Roles: CUDA0 = RTX 3080 20G (--gpus 0 selects the main card); CUDA1/2 = 2 × Tesla P40 24G
 export DS4_HELPER=1,2
 export DS4_HELPER_GB=24.5,24.5
 export DS4_HELPER_RECENT=4
+export DS4_HELPER_CHECK=1          # bit-exact verification of helper results at start-up
 export DS4_FLOW_HELPER=1
-export DS4_HELPER_CHECK=1       # startup bit-exactness verification against CPU lane
-# Optional gated multi-helper in-place prefill (gated by request new_tokens = prompt_tokens - reused):
-# Accelerates 512..4096 new tokens and 200K-context suffixes while falling back to FLOW for >=6K / 200K cold builds:
+
+# Helper prefill gated by NEW tokens of this request (prompt_tokens - reused):
 export DS4_HELPER_PROMPT=1
-export DS4_HELPER_PROMPT_F16=1
-export DS4_HELPER_OVERLAP=1
+export DS4_HELPER_PROMPT_F16=1      # FP16 activations/results: halves PCIe traffic
+export DS4_HELPER_OVERLAP=1         # overlap main-card compute with helper transfers
 export DS4_HELPER_PROMPT_MIN_T=384
 export DS4_HELPER_PROMPT_MAX_T=4096
-# Optional GGUF DSpark draft offload (uses ~7.4 GB helper VRAM & adds per-draft-step helper sync; off by default):
-# export DS4_HELPER_DRAFT=1
-# Optional test-only virtual multi-helper on a single physical GPU (do NOT use in production):
-# export DS4_HELPER_ALLOW_DUP=1
+
+# Decode: pin 28 physical cores across the 16 L3/CCX groups, leaving 4 cores for the system
+export MAYA_DS4_CPU_LANE_CPUS=0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30,1,5,9,13,17,21,25,29,3,11,19,27
+export MAYA_DS4_DSPARK_CUM=0.35     # DSpark confidence-product cut; .50 showed no gain
+# Do NOT set DS4_HELPER_DRAFT / DS4_DSPARK_SAMPLE / MAYA_DS4_DRAFT_COST / MAYA_DS4_LANE_WAVE / MAYA_DS4_LANE_XQ
+# Do NOT pass --dspark-conf (engine default 0.50) — measured 0.35 was 8.44% slower
+
+# Other final envs
+export MAYA_DS4_ARENA_THP=1
+export MAYA_VRAM_LATE_MB=0
+export MAYA_DS4_MARKOV_Q8=1
+export MAYA_DS4_DRAFT_VRAM=0
+export DS4_ENGRAM_CACHE_MB=2048
+export DS4_WARM_CAP_GB=236
+export MAYA_DS4_SLOT_KEEP=1
+export MAYA_DS4_SLOT_KEEP_ABLATE=1
+export MAYA_DS4_SLOT_CAP=16
+export MAYA_DS4_SLOT_RAM_GB=4
+export MAYA_DS4_SLOT_GB=16
+export MAYA_DS4_KEEP_THINKING=1
+export MAYA_DS4_PREFIX_KEEP=8
+export MAYA_DS4_PREFIX_GB=2
 ```
 
-**T9 Window Candidate Benchmarks** (`DeepSeek-V4.1-Flash-1214 UD-IQ3_S`, 1M FP4 KV, DSpark, `EPYC 7532` 256 GiB DDR4-2933 + `RTX 3080 20G` + `2x Tesla P40 24G` PCIe Gen3 x16, `N=5` medians per case, verbatim identical prompts, `temperature=0, top_p=1, seed=42`, `max_tokens=256`, `disk_gb=0.0`, `0 Xid / 0 OOM`; **gate verified; R4-1/R4-2 ABBA did not confirm 32T or CUM=0.50 — not adopted; deployed configuration: explicit 28T + CUM=0.35; 24h soak pending**):
+Launch args (`/etc/maya-deepseek/config.json`, excerpt): `--max-context 1048576 --tp 1 --gpus 0 --threads on --cpu-threads 28 --parallel 1 --vision on --dspark on --reserve-mib 768`, plus `--pack` (the model pack) and `--ablate` (optional uncensored LoRA; here `--ablate-scale 2.0 --ablate-default on`). `CUDA_VISIBLE_DEVICES` pins GPU UUIDs so `CUDA0=3080` and `CUDA1/2=P40` (`CUDA_DEVICE_ORDER=PCI_BUS_ID`).
 
-> *Highlights: (1) Adding a second P40 improves decode throughput across tested cases (`+9.4%` to `+17.0%`). (2) Same-GB `N=10` ABBA testing shows `DRAFT=0` and `DRAFT=1` achieve statistically tied end-to-end decode, while `DRAFT=0` frees ~7.4 GB of trunk expert slots and cuts `helper_ms` by ~2.2 pp (`~1.0%` vs `~3.2%`). (3) Gating `DS4_HELPER_PROMPT=1 + F16 + OVERLAP` with `MIN_T=384, MAX_T=4096` captures `+19.5%` on `cold_2k` and `+9.2%` on `200K suffix (~3K new)`; the gate is verified. The claimed `cold_8k +13.12%` was not attributable to 32T, and **R4-1 rejected 32T** (`cold_8k −6.62%`, CI `[-13.84,−0.03]` vs 28T; short-only gain `+3.40%`); **R4-2 rejected CUM=0.50** (`suffix Decode −0.72%`, CI `[-5.02,+2.46]`) → deployed configuration: explicit 28T + CUM=0.35. (4) The original top-1 ≥99% quality gate was not met (position Top-1 `67.46% / 64.29%`); the alternative Top-5 truncated-prefix distribution criterion passes (symmetric KL `0.0043–0.0050` ≤0.01, JS `0.0011–0.0012` ≤0.002, common-prefix positions ≥900) — not a claim of verbatim losslessness.*
+### 5.2 Code: what this fork changes
 
-| Configuration | `short_65` Eff Prefill / Decode | `cold_2k` Eff Prefill / Decode | `cold_8k` Eff Prefill / Decode | `200K cold build` (N=1) | `200K suffix (~3K new)` Eff Prefill / Decode |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| 1x P40 Helper (`24.5 GB`, `PROMPT=0`) | `51.5` / `31.6 tok/s` | `265.5` / `33.8 tok/s` | `778.9` / `32.3 tok/s` | `169.2 s` | `292.1` / `30.9 tok/s` |
-| 2x P40 (`49 GB`, `D0`, `28T`, `PROMPT=0`) | `63.3` / `35.6 tok/s` | `270.9` / `33.6* tok/s` | `684.6` / `35.6 tok/s` | `169.1 s` | `302.0` / `34.4 tok/s` |
-| **2x P40 (`49 GB`, `D0`, `32T`, `CUM=0.50`, `PROMPT[384..4096]`) — T9 window candidate; 32T/CUM=0.50 NOT ADOPTED by R4-1/R4-2** | **`65.9`** / `35.8 tok/s` | **`323.7`** / **`34.4 tok/s`** | **`774.4`** / `35.6 tok/s` (not attributed to 32T) | **`169.5 s`** (gate smoke N=1) | **`329.9`** / **`35.8 tok/s`** |
+`Maya-HelperPool` = upstream `mw00/project-maya v1.2.19` + the following (MIT; `main` / `feat/multi-helper-pool`):
 
-*\*Clean median excluding 2 Engram cold-disk outliers (`n=3`; all-5 median `32.0 tok/s`).*
+- **`src/ds4/ds4_helper_pool.hpp` / `ds4_model.cu`: N-helper expert pool** — `DS4_HELPER=1,2,...` list, per-card `DS4_HELPER_GB` budget, global hotness-interleaved placement (`plan_helper_interleaved`), and per-helper CUDA stream / worker thread / mailbox / `dead` flag. If one helper fails, only its experts fall back to the CPU lane while the other helpers keep working.
+- **Bounded-VRAM multi-helper prefill** — `DS4_HELPER_PROMPT=1` feeds prompts in tiles (≤2048) into each helper's `HelperPromptDev` scratch and lets the P40 compute the experts in its static pool; `DS4_HELPER_PROMPT_F16=1` uses FP16 activations/results, halving the four PCIe transfers; `DS4_HELPER_OVERLAP=1` launches helper work while the main card computes its shared experts.
+- **Per-request new-token gate** — `DS4_HELPER_PROMPT_MIN_T` / `MAX_T` (`e39feae4`): `prompt_new_tokens = prompt_tokens - reused` (`fp.ends.back()`); helper prefill runs only when `min ≤ new ≤ max`. Defaults 0/0 = off. We use 384 / 4096: triggers on 2K and 200K suffixes; skips short_65; falls back to FLOW on 8K / 200K cold builds.
+- **DSpark draft-expert offload** — `DS4_HELPER_DRAFT=1` puts 3 layers ×128 draft experts (~7.2 GB) into helper VRAM; here it ties CPU-lane draft end-to-end while taking trunk slots, so default is **D0** (off).
+- **Slots / prefix / telemetry** — `MAYA_DS4_SLOT_KEEP_ABLATE=1` etc. for cross-session KV reuse, `helper_ms` history, `reasoning_effort` telemetry (`serve/server.py`); fixes `Model::tiers()` wrongly counting helper trunk experts as SSD; `DS4_HELPER_CHECK=1` verifies each helper across 8 quant formats bit-for-bit at start-up.
+- A few upstream fixes were cherry-picked (e.g. `#1525` read DS4_IQ_AVX2 once, `#1770` literal image placeholders as text). See `git log` and the `DS4_HELPER*` entries of `docs/SETTINGS.md` for the full diff.
 
-*T9 is a window-level candidate result: gate `MIN_T/MAX_T` verified. R4-1 rejected explicit 32T (`cold_8k −6.62%`, CI `[-13.84,−0.03]`; only `short_65` eff `+3.40%`), and R4-2 rejected CUM=0.50 (`suffix Decode −0.72%`, CI `[-5.02,+2.46]`); the deployed final configuration is explicit 28T + CUM=0.35 (+ the proven gate). `cold_8k` 32T numbers are not attributed to 32T. The 24h soak is deferred until performance sign-off and final config lock. Original top-1 ≥99% quality gate not met; alternative Top-5 truncated-prefix KL/JS criterion used (see above).*
+### 5.3 Final performance (final settings, greedy `temp=0, seed=42, max_tokens=256`; medians/ranges over several windows)
+
+| Case | Effective prefill (tok/s) | TTFT (s) | Decode (tok/s) |
+| :--- | :---: | :---: | :---: |
+| `short_65` | 63.2–63.3 | ~1.04 | **35.0–35.4** |
+| `cold_2k` | **322–327** | 6.26–6.36 | **34.5–35.0** |
+| `cold_8k` | **780–782** | 10.48–10.53 | **35.0–35.7** |
+| `suffix_3k_after_200k` (~3,050 new) | **313–330** | 9.24–9.74 | **34.7–35.0** |
+| `200K cold build` | — | ~169.5 s (N=1) | — |
+| Default `temperature=1.0`: suffix / cold_2k | — | — | **31.90 / 31.95** (R5-Warm baseline) |
+
+- GPU expert hit rate **54.4%–61.2%** (CPU lane 38.8%–45.6%); `helper_ms` is only ~1.3%–1.4% of `ms_tok`; `engram_ms` ~0.5 ms warm (2–8 ms on cold disk — prewarm!).
+- Under load: P40s ~40–46°C (~140–146 W), 3080 82°C / ~320 W; `0 Xid / 0 OOM`; `disk_gb=0`; 200K cold build `reused=0`, suffix `reused=199966`.
+- **24h soak not done yet** (the owner said: after performance is satisfactory); that is the only remaining long-term stability item after this final deployment.
+
+## 6. How to use it and find your own best settings
+
+**Scope**: Linux + NVIDIA (verified with R580 / CUDA 12.4, `-DCMAKE_CUDA_ARCHITECTURES="61;86"`); `sm_86` (RTX 30) or newer Ampere main GPU; `sm_61` Tesla P40 24G helpers (Pascal, no Tensor Cores — only GGUF expert pools and helper prefill). Other models/quants need their own measurements.
+
+```sh
+git clone https://github.com/ifpig/Maya-HelperPool.git
+cd Maya-HelperPool
+./setup.sh            # upstream one-shot setup: pick model, download/pack, build, start; see docs/SETUP.md
+# or build maya-ds4 by hand (see docs/SETUP.md):
+# cmake -S . -B build-sm61-86 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="61;86"
+# cmake --build build-sm61-86 --target maya-ds4 -j16
+```
+
+1. Pin GPU order by UUID: `CUDA_DEVICE_ORDER=PCI_BUS_ID` + `CUDA_VISIBLE_DEVICES=<3080-UUID>,<P40-1-UUID>,<P40-2-UUID>`; `--gpus 0` selects the main card (3080); `DS4_HELPER=1,2` selects the two P40s.
+2. First enable only **`DS4_HELPER=1,2`, `DS4_HELPER_GB=24.5,24.5`, `DS4_HELPER_RECENT=4`, `DS4_FLOW_HELPER=1`, `DS4_HELPER_CHECK=1`** (each P40 24 GB with ECC off; `24.5 GB` is the helper-pool budget, leaving room for KV/DSpark/scratch). Check the log for each helper's CHECK pass and `helper_dead=0`.
+3. Then enable **`DS4_HELPER_PROMPT=1` / `F16=1` / `OVERLAP=1`**; choose `MIN_T` / `MAX_T` with a **10-step `new_tokens` sweep on your own model** (do NOT use total context). For 1214 IQ3_S the inflection is between 4096 and 6144; we use **384 / 4096**. Other models/quants/CPUs may differ.
+4. `--cpu-threads` = **physical cores − 4** (here 32−4=28), and pin `MAYA_DS4_CPU_LANE_CPUS` across L3/CCX to physical cores **0,2,…,30,1,5,…,29,3,11,19,27**; first run a read-only memory bandwidth curve (here 28T 139.71, 32T 144.70 GB/s: +4 cores buys only 3.6%, and 32T actually lost 6.6% in the A/B).
+5. DSpark: keep `MAYA_DS4_DSPARK_CUM=0.35`, **do not pass `--dspark-conf`** (default 0.50; 0.35 was 8.44% slower). `DS4_DSPARK_SAMPLE=1` (bare name — never `MAYA_` prefixed) only acts when `temperature>0`; after warm pages here it was +0.31% and missed the gate, can stay unset. `MAYA_DS4_DRAFT_COST=1` also missed the gate. Copy `MAYA_DS4_DRAFT_VRAM=0` / `MAYA_DS4_MARKOV_Q8=1`.
+6. **How to find your best settings**: copy the final baseline → run single-variable ABBA on your own fixed prompts → keep only switches that pass "**primary point estimate ≥+1.5%~+2% with 95% CI>0, secondary not worse**". Never trust a single point; remember cold `engram_ms` can cut decode by 10%–30%, so prewarm each block to ~0.5 ms or you will recreate our `R5-1A` cold-page false win.
+
+```sh
+# Fixed baseline (our 1214 IQ3_S final); scan DS4_HELPER_PROMPT_MAX_T/MIN_T for your hardware
+DS4_HELPER=1,2  DS4_HELPER_GB=24.5,24.5  DS4_HELPER_RECENT=4  DS4_FLOW_HELPER=1  DS4_HELPER_CHECK=1 \
+DS4_HELPER_PROMPT=1  DS4_HELPER_PROMPT_F16=1  DS4_HELPER_OVERLAP=1  DS4_HELPER_PROMPT_MIN_T=384  DS4_HELPER_PROMPT_MAX_T=4096 \
+MAYA_DS4_DSPARK_CUM=0.35  MAYA_DS4_DRAFT_VRAM=0  MAYA_DS4_MARKOV_Q8=1 \
+MAYA_DS4_CPU_LANE_CPUS=0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30,1,5,9,13,17,21,25,29,3,11,19,27 \
+maya-ds4 --serve --pack <your DeepSeek-V4.1-Flash-1214 UD-IQ3_S pack> --max-context 1048576 --tp 1 --gpus 0 \
+  --threads on --cpu-threads 28 --parallel 1 --vision on --dspark on --reserve-mib 768
+```
+
+> Different hardware (main-card bandwidth/VRAM, memory channels, number of P40s) — measure again: these final settings are only claimed for our `EPYC 7532 + 256 GiB DDR4-2933 + 3080 20G + 2×P40 24G` running `DeepSeek-V4.1-Flash-1214 UD-IQ3_S`. We only verified Linux; upstream Windows/AMD support does not mean it was tested here.
+
+## 7. Discussion and PRs
+
+This is a community fork hacked by one person at the end of 2026 — far from perfect. Issues and PRs welcome:
+
+- **More P40 helpers** (3? more?) — N-helper pool scaling, limits, PCIe topology; two is just our starting point.
+- **P40s joining host-expert prefill** — M2 already showed the real-GEMM bottleneck (3.30 TFLOPS). Faster IQ3_S/Q3_K kernels, or a token-reduced return path? If it clears 25%, we'll build it.
+- **CUDA Graphs / launch fusion / tail-wave scheduling** — the 3080 has only 358 MiB free; if you can free some without cost (or find a zero-VRAM path), try it.
+- **DSpark / speculative decoding** — DFlash2 exists only for the GLM path (not for DeepSeek); if a DeepSeek-V4.1 drafter or new sampling strategy exists, please share.
+- **Other quants/platforms** — different models, main cards, CPUs, or number of P40s: data welcome, as long as reproducible (same prompts, N, CI).
+
+> **Maya-HelperPool (`helperpool-v1.0.0`)** — *an unofficial community fork of [Project Maya](https://github.com/mw00/project-maya) (based on `v1.2.19`); not affiliated with or endorsed by Peasant Smith / Project Maya.* Continues under the upstream [MIT License](LICENSE); the Qwen4 engine retains its Project Maya Attribution License 1.0 (see [LICENSES.md](LICENSES.md)).
+>
+> **From the "Project Maya" heading below is the upstream Project Maya README, kept for reference. The fork-specific content is everything above this line.**
+
+---
 
 ---
 

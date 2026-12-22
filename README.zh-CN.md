@@ -1,44 +1,229 @@
-> **Maya-HelperPool (`helperpool-v1.0.0`)** —— [Project Maya](https://github.com/mw00/project-maya) 的非官方社区 Fork（基于上游 `v1.2.19`，*Unofficial community fork of Project Maya, not affiliated with or endorsed by Peasant Smith / Project Maya*）。
->
-> - **核心扩展：** 将 `maya-ds4`（DeepSeek-V4.1-Flash）由单辅助卡扩展为 **N 卡多辅助专家池**（`DS4_HELPER=1,2,...`、`DS4_HELPER_GB=24.5,24.5,...`），支持全局热度轮询均衡分配、单卡故障隔离与 CPU 降级接管、GGUF DSpark 草稿专家卸载（`DS4_HELPER_DRAFT=1`）、有界显存分块多辅助卡并行 Prefill（`DS4_HELPER_PROMPT=1`）、FP16 传输（`DS4_HELPER_PROMPT_F16=1`）、侧流重叠（`DS4_HELPER_OVERLAP=1`）、**按新增 token 数自适应门控**（`DS4_HELPER_PROMPT_MIN_T` / `DS4_HELPER_PROMPT_MAX_T`，默认关闭）、可选无审查跨会话 KV 槽复用（`MAYA_DS4_SLOT_KEEP_ABLATE=1`）及服务端思考强度遥测。
-> - **Pascal (`sm_61`) 辅助卡支持矩阵：** 已在 Linux + NVIDIA R580 驱动 + CUDA 12.x（`-DCMAKE_CUDA_ARCHITECTURES="61;86"`）实机验证通过。
-> - **开源协议与署名声明：** 延续上游 [MIT License](LICENSE)。Qwen4 引擎保留 Project Maya Attribution License 1.0 署名声明：*Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya*（详见 [LICENSES.md](LICENSES.md)）。
+**简体中文** | [English](README.md)
 
-### Maya-HelperPool 多辅助卡配置与实测基准
+# Maya-HelperPool
+
+> **给 748B 级 MoE 模型做一个便宜的大容量显存池：1 张 Ampere 主卡 + N 张二手 Tesla P40 24G。**
+> 基于 [Project Maya](https://github.com/mw00/project-maya) `v1.2.19` 的非官方社区 Fork（`helperpool-v1.0.0`），把 `maya-ds4` 从“最多 1 张辅助卡”改造成可横向扩展的 **N 卡多辅助专家池**。MIT License；与 Project Maya 作者无隶属或背书关系。
+
+本机（`192.168.1.201`）实测：`DeepSeek-V4.1-Flash-1214 UD-IQ3_S`（748B MoE，1M context，Vision，DSpark）在 **RTX 3080 20G + 2× Tesla P40 24G** 上达到 **35–36 tok/s greedy Decode**（默认 `temperature=1.0` 下约 32 tok/s）；2K Prefill ~325 tok/s、8K 冷 Prefill ~780 tok/s（TTFT ~10.5 s）、200K suffix ~325 tok/s；GPU 显存专家命中 **54%–61%**；全程 0 Xid / 0 OOM。下面是完整的前因后果、实测数据、上限分析、调参记录与用法。
+
+**目录**：1. 缘起 · 2. 实验 0/1/2 张 P40 · 3. 理论上限与下限 · 4. 调优史 · 5. 定版配置、代码与性能 · 6. 别人怎么用 · 7. 欢迎讨论与 PR
+
+---
+
+## 1. 缘起
+
+Maya-HelperPool 是被一台机器的故障“逼”出来的，不是先有架构再找场景：
+
+| 阶段 | 硬件 | 运行 | 发生了什么 |
+| :--- | :--- | :--- | :--- |
+| **V1.0** | 双路 Xeon E5-2686 v4 · 128 GiB **DDR3-1600** · **单 Tesla P40 24G** | Qwen4-35B-A3B（UD-IQ4_XS，llama.cpp） | 速度不慢，但“智商不够”：连 UTF-8 都能转错，和官方 DeepSeek-V4.1 差距很大。于是决定上真正能打的 DeepSeek。 |
+| **V2.0** | EPYC 7532 32C/64T · 256 GiB DDR4-2933 ECC · **双 RTX 3080 20G（魔改涡轮）** | DeepSeek-V4.1-Flash-1214 UD-IQ3_S（748B MoE、1M context、Vision、DSpark） | 整机约 ¥20,027。验收期间一张 3080 突发故障（焦糊味、掉卡），送修；后来返修卡被退货，只剩一张 3080。 |
+| **过渡期** | 保留的一张 **RTX 3080 20G** + 一张闲置的 **老 P40 24G** | 把 P40 插回机箱，作为 Maya 原生 `DS4_HELPER=1` 的专家缓存卡 | 意外地好用：Decode 从约 31 提到 35–40 tok/s，P40 只有约 40°C。P40 算得慢，但“当显存”极其便宜好用。 |
+| **3.0 / 本项目** | 3080 20G + **2× Tesla P40 24G（新购的涡轮版）**，总显存 68 GiB | 把上游 `v1.2.19` 的“最多 1 张 helper”改成 **N 张 helper 专家池** → **Maya-HelperPool** | 稳定 35–36 tok/s greedy，显存专家命中 54%–61%。“1 张 Ampere 主卡 + 多张便宜的 P40 24G”成为我们找到的最高性价比路线。 |
+
+**为什么“一主卡 + 多张 P40”是最划算的？** 一张 RTX 3080 20G 扣掉注意力/KV/缓冲后只剩约 425 个专家槽（~7 GB），模型 253.6 GB 的主干专家有约 85% 还得 CPU 从 DDR4 慢慢算。两张二手 P40 24G 每张只要千元级，就能再给出 **49 GiB** 显存，装下 **2,835 个静态专家 + 160 个 recent 动态槽**。实测 **GPU 显存命中 54.4%–61.2%**（纯解码时 CPU lane 只承接 38.8%–45.6% 的专家路由），Decode 从单 3080 的 **23–24.5 tok/s** 提到 **35–36 tok/s**。在 Batch=1 下，花 ¥3,800 再买一张 3080 做两层切分往往有一半时间在等另一半；而便宜的 P40 24G 做专家显存池，正好补上“显存容量便宜”这个缺口。
+
+**项目目标**：让任何有“1 张现代主卡 + 若干张便宜大显存老卡（如 P40 24G）”的人，都能把 Project Maya 变成多辅助卡专家池，并用可复现的测量找到自己的最佳参数。
+
+> 时间线来源：2026-12-11～16 的反重力（Antigravity）会话 `7b25b030-a1e8-4768-9b83-0fdfcee23349`、`7a7d57ce-b00c-4858-ac30-10eec679bc25` 及 `V2.0` / `V3.0` 报告。原话：“这个 qwen 的智商还是太低，和我使用的官方 deepseek v4.1 差距很大，你看他连转个 utf8 都会出错。”
+
+## 2. 实验：0 / 1 / 2 张 P40 的实测性能
+
+模型统一为 `DeepSeek-V4.1-Flash-1214 UD-IQ3_S`（1M FP4 KV，DSpark，Vision，默认无审查 LoRA）；prompt 逐字同题、每用例先跑同长度 warm-up、`temperature=0, top_p=1, seed=42`、`max_tokens=256`、冻结只读 expert-profile、每臂清空临时 KV 槽、`disk_gb=0`、0 Xid / 0 OOM。每格为 **有效 Prefill tok/s / Decode tok/s** 的中位数。
+
+| 配置 | `short_65` | `cold_2k` | `cold_8k` | `200K suffix (~3K new)` |
+| :--- | :---: | :---: | :---: | :---: |
+| **单 RTX 3080 20G**（无任何辅助卡，N=3） | 19.6 / **23.3** | 262.9 / **22.3** | 750.5 / **24.5** | 298.1 / **24.3** |
+| **+ 1× Tesla P40 24G helper**（24.5 GB，PROMPT=0，N=5） | 51.5 / **31.6** | 265.5 / **33.8** | 778.9 / **32.3** | 292.1 / **30.9** |
+| **+ 2× Tesla P40 24G helper**（49 GB，D0，28T，PROMPT=0，N=5） | 63.3 / **35.6** | 270.9 / **33.6*** | 684.6 / **35.6** | 302.0 / **34.4** |
+| **定版：+2×P40 + `PROMPT[384..4096]` + D0 + CHECK1 + 28T + CUM=.35** | 63.2 / **35.0–35.4** | **322–327** / **34.5–35.0** | ~780 / **35.0–35.7** | **313–330** / **34.7–35.0** |
+
+\* 剔除 2 个 Engram 冷盘离群点后的干净中位数（`n=3`）；全 5 轮中位为 `32.0 tok/s`。
+
+- **单 3080 的 23–24.5 tok/s 是本轮新补测（N=3，2026-12-22 16:29–16:47 JST）**；其余为 `R2`/`T9`/`R4` 历史窗口的 N=5 中位数（同一模型、同题、同协议）。不同窗口有少量状态/Engram 温差，看方向与量级。
+- **+1 张 P40 相对单 3080**：Decode 约 **+27% ~ +52%**（suffix 24.3→30.9、2K 22.3→33.8）；**第 2 张 P40 相对单 P40**：Decode **+9.4% ~ +17.0%**（阶段 2 的 N=5 同题四场景）。显存命中提升到单 P40 的约 45%（CPU lane 54.4%）、双 P40 的 54%–61%。
+- **8K 冷 Prefill** 三者都在 750–780 tok/s：它由 3080 那一条 H2D 决定（§3.2），加 P40 不会自动加速超长冷读；**2K / suffix** 的 Prefill 提升来自 `PROMPT` 门控（`384..4096` 新增 token 时让 P40 算自己静态 VRAM 里的专家）：`cold_2k` 270.9→322–327、`suffix` 302→313–330。
+- 200K 冷建 ~**169.5 s**（N=1 烟测，T9 窗口）；`suffix` 全部 `reused=199966`（约 3,050 新增 token）。
+- 默认生产采样 `temperature=1.0` 下（R5-1-Warm 暖页基线，N=10）：suffix **31.90**、cold_2k **31.95** tok/s。上表全部是 `temp=0` 的 greedy 口径。
+
+## 3. 这套硬件的上限与下限
+
+硬件：`EPYC 7532`（32C/64T，8 通道 DDR4-2933，256 GiB，实测纯只读峰值 **139.71 GB/s** @28T）+ `RTX 3080 20G`（H2D 25.44 GB/s）+ `2× Tesla P40 24G`（各 13.10 GB/s）。三卡并发 H2D 实测 **51.97 GB/s**（51.50–52.36），3080 并发 25.80 没被挤慢。
+
+### 3.1 Decode：已经贴着 DDR4 带宽的平台期
+
+`engine.log` 里一条真实的 200K 纯 Decode 请求（1,457 tokens / 41.394 s = 35.20 tok/s，CPU lane 45.6%）的精确账本：
+
+- 主干路由总次数约 458,160，加 DSpark 草稿专家 20,250 次 → 478,410 picks；CPU-lane 命中 ~218,155 次 → **每产出 1 个 token 约 149.7 次 CPU-lane picks**；
+- 同一验证窗口内同专家会合并（5%–10%），每 token 实际从 DDR4 流式读 **约 135–142 个唯一专家 × 16.60 MB = 2.24–2.36 GB/tok**；
+- 35.20 tok/s 下，**全周期时间平均 DDR4 专家带宽 = 79–83 GB/s，只占 28T 峰值 139.71 的 57%–60%**（活跃期瞬时已贴墙；余下约 35%–40% 墙钟是 43 层串行调度/尾波、3080 非 MoE 阶段和被拒草稿白读）。
+
+**所以：**
+
+- **理论上限（100% 占满 DDR4 带宽、没有空泡）**：`139.71 / 2.24–2.36 ≈ 59–62 tok/s`，约 **60 tok/s**。
+- **当前实测平台**：**35–36 tok/s**（≈ 上限的 57–60%）。R5 把 7 个零代码候选全试了一遍，没有能过主门禁的 → 这就是可复现的“平台期”。
+- **下限（无辅助卡）**：单 3080 = **23–24.5 tok/s**；加 1 张 P40 = **31–34**；加 2 张 P40 = **35–36**。
+
+### 3.2 Prefill：8K 冷读贴着 3080 单条 H2D 的墙
+
+- 冷 8K（也是 200K 冷建）时，253.6 GB host 专家权重必须经 **3080 的 25.44 GB/s** H2D 搬一遍：**9.97 s + 固定开销 ~0.52 s = 10.49 s**，对应 eff_prefill 上限约 **8192 / 10.49 ≈ 781 tok/s**。实测 774–780 → **已是这个上限的 ~99%**（门控 >4096 回退 FLOW，P40 不参与）。
+- **2K / suffix** 在 `DS4_HELPER_PROMPT` 门控（`MIN_T=384, MAX_T=4096`）下，让 P40 直接算它自己显存里的 2,835 个专家：`cold_2k` 270.9→322–327（**+19.5%**），`200K suffix` 302→313–330（**+9.2%**），TTFT 从 7.57 s→6.3 s、10.59 s→9.24–9.74 s。不加门控，8K 会从 780 掉到 620–690，200K 冷建会从 169 s 变 240 s——`MAX_T=4096` 是必须的。
+- **另一条理论上限（让 P40 也读 host 专家参与 Prefill，R3-5 Path B-lite）**：三路并发 H2D 实测 51.97 GB/s 过线；但 P40（sm_61 无 Tensor Core）用真实 IQ3_S 权重做 GEMM，在 8K 平均每专家 128 行时只有 **3.30 TFLOPS / 5.54 GB/s**（低于 6.0 参考线），40 层单层模型得 **7.99 s / −23.9%**，未到 25% 立项线 → 按预写规则**不立项、未写引擎代码**。若它过线，理论上限可到 ~7.99 s（−23.9%），但那是假设，不是当前实现。
+- **保底/最坏**：200K 冷建 ~169.5 s（N=1）；8K TTFT ~10.5 s；200K suffix TTFT ~9.2–9.7 s、Decode ~35。
+
+### 3.3 一表看清上限、实测与下限
+
+| 指标 | 理论上限（理想） | 定版实测 | 单 3080 实测（下限） |
+| :--- | :---: | :---: | :---: |
+| Greedy Decode | **~60 tok/s**（DDR4 100% 占满） | **35–36 tok/s** | 23–24.5 tok/s |
+| 8K 冷 Prefill | **~781 tok/s**（单条 H2D 走完 253.6 GB） | **~780 tok/s**（99% 贴墙） | 750.5 tok/s |
+| 2K Prefill（带门控） | — | **~322–327 tok/s** | 262.9 tok/s |
+| 200K suffix（带门控） | — | **~313–330 tok/s** | 298.1 tok/s |
+
+> 一句话：**8K Prefill 几乎到墙；Decode 到理论天花板的约 60%，但剩下的 40% 是调度/尾波/非 MoE 串行空泡——R5 试过的 7 个零代码开关都补不上来。想再上一个大台阶，要动内核/调度，或换更大显存/更快主卡，而不是再开一个小开关。**
+
+## 4. 调优史：思路 → 怎么验证 → 结果 → 是否采用
+
+> 纪律：逐字同题；每用例同长度 warm-up；`temperature=0, top_p=1, seed=42`，`max_tokens=256`；`N≥5`（关键裁决 N=10 独立题 ABBA）；报告 95% CI 而不是只报点值。显存/温度/Xid/OOM 全程监控。带 * 的是 N=5 的初筛。
+
+| # | 思路 | 怎么验证的 | 实测结果 | 采用？为什么 |
+| :---: | :--- | :--- | :--- | :--- |
+| 1 | **N 卡辅助池（第 2 张 P40）** | 阶段 2：N=5 同题、单 P40 vs 双 P40，D0 | Decode **+9.4% ~ +17.0%**；显存专家命中升至 54%–61% | **采用**。约千元买一个 24G 专家池，全套里最大的一次提升 |
+| 2 | **DSpark 草稿专家卸载 D1 → D0** | R2-1：同 24.5 GB、N=10 ABBA | Decode 统计持平；D0 释放 **447 个主干专家 ≈7.4 GB**，`helper_ms` ~3.2%→~1.0% | **采用 D0 + `DS4_HELPER_CHECK=1`**；D1 仅作可选 |
+| 3 | **自适应 PROMPT 门控 + F16 + OVERLAP**（按新增 token） | R2-2：10 档 new_tokens 精扫 N=5；T9 N=5 | 512..4096 **+4.7%~+32.9%**；6144 −9.14%、8192 −15.67%；T9 `cold_2k` +19.5%、suffix +9.2%、TTFT −16.3%/−8.45%；>4096 回退 | **采用 `MIN_T=384, MAX_T=4096`**。不加门控会在 8K/200K 冷建退化 |
+| 4 | **CPU 线程数 / 绑核：28T vs 31T/32T/SMT** | Phase3A 内存带宽曲线；R4-1 N=10 ABBA（显式 32 物理核）；R5-2B N=10（31T） | 只读峰值 28T 139.71、32T 144.70（仅 +3.6%）；R4-1 **32T cold_8k −6.62% CI[−13.84,−0.03]**，仅 short_65 eff +3.40%；31T 三个 Decode 点值为负、suffix `engram_ms` +16.81% 显著 | **采用 28T 显式绑 28 个物理核**（留 4 个核给系统）；32T/31T 不采用 |
+| 5 | **`MAYA_DS4_DSPARK_CUM` .50 vs .35** | Phase3A 初筛（首臂 B0 慢态漂移）；R4-2 隔离 ABBA N=10 | suffix Decode **−0.72% CI[−5.02,+2.46]** | **维持 `.35`**；原 +5.57% 未能复现 |
+| 6 | **`--dspark-conf` 0.35 vs 默认 0.50**（同开 SAMPLE=1） | R5-1B：N=10，temp=1.0 | suffix **−8.44% CI[−18.31,−3.63]** | **不采用**，维持默认 0.50 |
+| 7 | **`DS4_DSPARK_SAMPLE=1`**（真实 temp1.0 采样） | R5-1A N=10；R5-1-Warm N=10（全题预热） | 1A 混合冷页点值 +11.99% CI[−6.12,+29.02]；暖页后 **+0.31% CI[−2.88%,+6.33%]**；接受率 +4.59 pp 显著但 offered −7.67% | **不采用**。“接受率升”不等于端到端更快 |
+| 8 | **`MAYA_DS4_DRAFT_COST=1`**（自适应成本窗口） | R5-3：N=10，temp=1.0，`CUM` unset，三频段热身 | suffix **+3.35% CI[−3.35%,+8.69]**；cold2k +3.40% CI[−0.32,+7.72]；接受率显著升 | **不采用**，保留无状态固定 `.35` |
+| 9 | **CPU-lane `LANE_WAVE=1` + `LANE_XQ=1`** | R5-2A N=10；`DS4_CPU_FLOW_CHECK=1` 0 differed | suffix **−0.99% CI[−9.73,+7.98]**；cold2k **+4.65% CI[+0.59,+7.10]** 显著 | **不采用**（主指标未过；cold2k 信号留作备忘） |
+| 10 | **同比特 Decode 融合开关**（3 组 A/B/C） | Phase3A：N=5，按组捆绑测试 | 无正显著；G_C `short_65` 点值 27.3 vs 36.9（−26%）；`ROUTER_BF16` 实测 0 个 BF16 router | **不采用**（捆绑组，未逐 flag 拆测） |
+| 11 | **P40 参与 host 专家 Prefill**（R3-5 Path B-lite） | R4-6：M1 并发 H2D；M2 真实 IQ3_S 专家 GEMM（layer39，384 experts）；M3 单层模型 | M1 51.97 GB/s PASS；M2 r=128 只有 **3.30 TFLOPS / 5.54 GB/s**（<6.0）；M3 **7.99 s / −23.9%**（<25%） | **不立项**（未写引擎代码）；不等于“永远不可行” |
+| 12 | **CUDA Graphs** | 可行性评估：需 500–700 MiB free；3080 只余 358 MiB；ROUTER_BF16 省 0 | 未实测 | **暂缓**（要先少放 30–45 个 3080 专家，净收益未知） |
+| 13 | **Flow 读前参数**（SPEC_Q / SPEC_WASTE / SETTLE_MS） | R3-6，未测 | — | **暂缓**（低优先） |
+| 14 | **slot / prefix / parallel>1 / HELPER_DIRECT / prompt-scratch 共享 / YOCO_KEEP** | 未测或仅代码级评估 | — | **后续版本**（需改代码 / 非单用户场景） |
+
+- **质量验证（R2-4）**：30 题、`temperature=0, seed=42, max_tokens=64`、`top_logprobs=5`。同前缀 Top-5 截断对称 **KL 0.00426–0.00498**、**JS 0.00105–0.00122**（阈值 ≤0.01 / ≤0.002），共前缀 ~951–1,016 位置 → 按**替代分布口径**通过。**原 top-1 ≥99% 门槛未达**（位置 Top-1 仅 67.46% / 64.29%，整题逐字一致 8/30、6/30），不宣称逐字无损；仅覆盖 Top-5 截断。
+- 另：`MAYA_DS4_LANE_PARITY=0` 时 CPU lane 与 GPU 的浮点归约顺序不同，**跨冷启 greedy 也不保证逐字一致**（引擎文档已说明，R2-4 与 R5 greedy sanity 都观察到了）。这不是 `SAMPLE=1` 引入的。
+
+## 5. 定版配置、代码与最终性能
+
+### 5.1 定版参数（2026-12-19 部署，2026-12-22 封箱，`helperpool-v1.0.0`）
 
 ```sh
-# 示例：1x RTX 3080 20G 主卡 (--gpus 0) + 2x Tesla P40 24G 辅助专家池（合计 49 GB）
+# 角色：CUDA0 = RTX 3080 20G (--gpus 0 选主卡)；CUDA1/2 = 2 × Tesla P40 24G
 export DS4_HELPER=1,2
 export DS4_HELPER_GB=24.5,24.5
 export DS4_HELPER_RECENT=4
+export DS4_HELPER_CHECK=1          # 启动时逐字节校验 helper 结果
 export DS4_FLOW_HELPER=1
-export DS4_HELPER_CHECK=1       # 启动时逐比特核验辅助卡输出一致性
-# 可选按新增 token 数 (prompt_tokens - reused) 门控的多辅助卡原地 Prefill：
-# 512..4096 新增 token 与 200K 上下文后缀走双辅助卡提速，>=6K 与 200K 冷建自动回退 FLOW 零退化：
+
+# 按本次新增 token (prompt_tokens - reused) 门控的辅助卡 Prefill：
 export DS4_HELPER_PROMPT=1
-export DS4_HELPER_PROMPT_F16=1
-export DS4_HELPER_OVERLAP=1
+export DS4_HELPER_PROMPT_F16=1      # FP16 激活/输出，PCIe 流量减半
+export DS4_HELPER_OVERLAP=1         # 主卡计算与 helper 搬运重叠
 export DS4_HELPER_PROMPT_MIN_T=384
 export DS4_HELPER_PROMPT_MAX_T=4096
-# 可选 GGUF DSpark 草稿专家卸载（约占用 7.4 GB 辅助显存并增加草稿步同步等待，默认关闭）：
-# export DS4_HELPER_DRAFT=1
-# 仅限单卡开发测试的虚拟多卡模式（切勿用于生产）：
-# export DS4_HELPER_ALLOW_DUP=1
+
+# Decode：28 个物理核显式绑核（跨 16 个 L3/CCX，留 4 个核给系统）
+export MAYA_DS4_CPU_LANE_CPUS=0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30,1,5,9,13,17,21,25,29,3,11,19,27
+export MAYA_DS4_DSPARK_CUM=0.35     # DSpark 接受概率累积 cut；.50 无收益
+# 不设 DS4_HELPER_DRAFT / DS4_DSPARK_SAMPLE / MAYA_DS4_DRAFT_COST / MAYA_DS4_LANE_WAVE / MAYA_DS4_LANE_XQ
+# 不传 --dspark-conf（引擎默认 0.50）——实测 0.35 更慢 8.44%
+
+# 其余定版 env
+export MAYA_DS4_ARENA_THP=1
+export MAYA_VRAM_LATE_MB=0
+export MAYA_DS4_MARKOV_Q8=1
+export MAYA_DS4_DRAFT_VRAM=0
+export DS4_ENGRAM_CACHE_MB=2048
+export DS4_WARM_CAP_GB=236
+export MAYA_DS4_SLOT_KEEP=1
+export MAYA_DS4_SLOT_KEEP_ABLATE=1
+export MAYA_DS4_SLOT_CAP=16
+export MAYA_DS4_SLOT_RAM_GB=4
+export MAYA_DS4_SLOT_GB=16
+export MAYA_DS4_KEEP_THINKING=1
+export MAYA_DS4_PREFIX_KEEP=8
+export MAYA_DS4_PREFIX_GB=2
 ```
 
-**T9 窗口级候选基准**（`DeepSeek-V4.1-Flash-1214 UD-IQ3_S`，1M FP4 KV，DSpark，`EPYC 7532` 256 GiB DDR4-2933 + `RTX 3080 20G` + `2x Tesla P40 24G` PCIe Gen3 x16，每用例 `N=5` 中位数、逐字同题、`temperature=0, top_p=1, seed=42`、`max_tokens=256`、`disk_gb=0.0`、`0 Xid / 0 OOM`；**门控已实证；R4-1/R4-2 ABBA 未证实 32T 或 CUM=0.50 → 不采纳；已部署显式 28T + CUM=0.35；24h soak 推迟**）：
+启动参数（`/etc/maya-deepseek/config.json` 的 args 节选）：`--max-context 1048576 --tp 1 --gpus 0 --threads on --cpu-threads 28 --parallel 1 --vision on --dspark on --reserve-mib 768`，再加 `--pack`（模型 pack）、`--ablate`（可选的无审查 LoRA，本机使用 `--ablate-scale 2.0 --ablate-default on`）。`CUDA_VISIBLE_DEVICES` 用 GPU UUID 锁死 `CUDA0=3080, CUDA1/2=P40`（`CUDA_DEVICE_ORDER=PCI_BUS_ID`）。
 
-> *核心实证结论：① 追加第二张 P40 后全场景 Decode 提升 `+9.4% ~ +17.0%`。② 同容量 `N=10` ABBA 专测证实 `DRAFT=0` 与 `DRAFT=1` 端到端 Decode 统计持平，但 `DRAFT=0` 净释放 ~7.4 GB 主干热专家槽并将 `helper_ms` 压低约 2.2 pp（`~1.0%` vs `~3.2%`）。③ 开启 `DS4_HELPER_PROMPT=1 + F16 + OVERLAP` 并配合 `MIN_T=384, MAX_T=4096` 后，`cold_2k` 显著提速 `+19.5%`、`200K suffix (~3K 新增)` 显著提速 `+9.2%`（门控已实证）；`cold_8k +13.12%` 不可归因 32T，**R4-1 否决 32T**（cold_8k −6.62%，CI `[-13.84,−0.03]`；仅 short_65 +3.40%），**R4-2 否决 CUM=0.50**（suffix Decode −0.72%，CI `[-5.02,+2.46]`）→ 已部署显式 28T + CUM=0.35。④ 原 `top-1 ≥99%` 质量门槛未达（position Top-1 仅 `67.46% / 64.29%`）；改用同前缀 Top-5 截断分布替代口径通过（对称 KL `0.0043–0.0050` ≤0.01、JS `0.0011–0.0012` ≤0.002、共前缀位置 ≥900），不宣称整题逐字无损。*
+### 5.2 代码：这个 Fork 改了什么
 
-| 配置 | `short_65` Eff Prefill / Decode | `cold_2k` Eff Prefill / Decode | `cold_8k` Eff Prefill / Decode | `200K 冷建` (N=1) | `200K suffix (~3K 新增)` Eff Prefill / Decode |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| 单 P40 辅助卡 (`24.5 GB`, `PROMPT=0`) | `51.5` / `31.6 tok/s` | `265.5` / `33.8 tok/s` | `778.9` / `32.3 tok/s` | `169.2 s` | `292.1` / `30.9 tok/s` |
-| 双 P40 (`49 GB`, `D0`, `28T`, `PROMPT=0`) | `63.3` / `35.6 tok/s` | `270.9` / `33.6* tok/s` | `684.6` / `35.6 tok/s` | `169.1 s` | `302.0` / `34.4 tok/s` |
-| **双 P40 (`49 GB`, `D0`, `32T`, `CUM=0.50`, `PROMPT[384..4096]`) — T9 窗口候选；32T/CUM=.50 被 R4-1/R4-2 否决** | **`65.9`** / `35.8 tok/s` | **`323.7`** / **`34.4 tok/s`** | **`774.4`** / `35.6 tok/s`（不归因 32T） | **`169.5 s`**（门控烟测 N=1） | **`329.9`** / **`35.8 tok/s`** |
+`Maya-HelperPool` = 上游 `mw00/project-maya v1.2.19` + 下列改动（MIT，主线见 `main` / `feat/multi-helper-pool`）：
 
-*\*剔除 2 次 Engram 失温离群点后的干净中位数（`n=3`；全 5 轮中位 `32.0 tok/s`）。*
+- **`src/ds4/ds4_helper_pool.hpp` / `ds4_model.cu`：N 卡辅助专家池** — `DS4_HELPER=1,2,...` 列表、`DS4_HELPER_GB` 每卡显存上限、全局 expert 热度交错分配（`plan_helper_interleaved`）、每 helper 独立 stream / 线程 / mailbox / `dead` 故障位；单卡故障只让 CPU lane 接管该卡的专家，其它 helper 继续工作。
+- **多辅助卡有界显存 Prefill** — `DS4_HELPER_PROMPT=1` 把 prompt 分批（tile ≤2048）送入辅助卡的 `HelperPromptDev` scratch，让 P40 计算它静态池里的专家；`DS4_HELPER_PROMPT_F16=1` 用 FP16 激活/结果，四段 PCIe 流量减半；`DS4_HELPER_OVERLAP=1` 在主卡共享专家计算的同时提前发 helper 请求。
+- **按新增 token 的门控** — `DS4_HELPER_PROMPT_MIN_T` / `MAX_T`（`e39feae4`）：`prompt_new_tokens = prompt_tokens - reused`（`fp.ends.back()`），只在 `min ≤ new ≤ max` 时走 helper Prefill；默认 0/0 = 关。本机设 384 / 4096：2K 与 200K suffix 触发；short_65 跳过；8K / 200K 冷建自动回退 FLOW。
+- **DSpark 草稿专家卸载** — `DS4_HELPER_DRAFT=1`：把 3 层 ×128 草稿专家（~7.2 GB）放到 helper 显存；本机实测与放 CPU 端到端持平，但占主干槽，所以默认 **D0**（关闭）。
+- **槽位/前缀与遥测** — `MAYA_DS4_SLOT_KEEP_ABLATE=1` 等跨会话 KV 复用、`helper_ms` 历史、`reasoning_effort` 遥测（`serve/server.py`）；`Model::tiers()` 修正 helper 主干专家被误算入 SSD 的问题；`DS4_HELPER_CHECK=1` 启动校验每张 helper 的 8 种格式结果逐比特一致。
+- 另 cherry-pick 了上游少量修复（如 `#1525` DS4_IQ_AVX2 只读一次、`#1770` 文本中的图片占位符）。完整 diff 见 `git log` 与 `docs/SETTINGS.md` 的 `DS4_HELPER*` 条目。
 
-*T9 只作窗口级候选：门控 `MIN_T/MAX_T` 已实证。R4-1 否决显式 32T（`cold_8k −6.62%`，CI `[-13.84,−0.03]`；仅 `short_65` eff `+3.40%`）；R4-2 否决 CUM=0.50（`suffix Decode −0.72%`，CI `[-5.02,+2.46]`）；已部署显式 28T + CUM=0.35（保留已证实的门控）。`cold_8k` 的 32T 数字不归因 32T；24h soak 等性能满意、锁定最终配置后再做。原 top-1 ≥99% 质量门槛未达，改用 Top-5 截断前缀 KL/JS 替代口径（见上）。*
+### 5.3 最终性能（定版，greedy `temp=0, seed=42, max_tokens=256`；多次窗口的中位 / 范围）
+
+| 场景 | 有效 Prefill (tok/s) | TTFT (s) | Decode (tok/s) |
+| :--- | :---: | :---: | :---: |
+| `short_65` | 63.2–63.3 | ~1.04 | **35.0–35.4** |
+| `cold_2k` | **322–327** | 6.26–6.36 | **34.5–35.0** |
+| `cold_8k` | **780–782** | 10.48–10.53 | **35.0–35.7** |
+| `suffix_3k_after_200k`（~3,050 new） | **313–330** | 9.24–9.74 | **34.7–35.0** |
+| `200K 冷建` | — | ~169.5 s（N=1） | — |
+| 默认 `temperature=1.0`：suffix / cold_2k | — | — | **31.90 / 31.95**（R5-Warm 基线） |
+
+- GPU 显存专家命中 **54.4%–61.2%**（CPU lane 38.8%–45.6%）；`helper_ms` 只占 `ms_tok` 约 1.3%–1.4%；`engram_ms` ~0.5 ms（冷盘时 2–8 ms，需要预热）。
+- 满载：P40 ~40–46°C（~140–146 W），3080 82°C / ~320 W；`0 Xid / 0 OOM`；`disk_gb=0`；200K 冷建 `reused=0`，suffix `reused=199966`。
+- **未做 24h soak**（按大王“性能满意后再做”的定调）；这是最终部署后的唯一长期稳定性待办。
+
+## 6. 别人怎么用、怎么找到自己的最佳参数
+
+**适用**：Linux + NVIDIA（我们验证的是 R580 / CUDA 12.4，`-DCMAKE_CUDA_ARCHITECTURES="61;86"`）；主卡 `sm_86`（RTX 30 系）或更新 Ampere，辅助卡 `sm_61` Tesla P40 24G（Pascal 无 Tensor Core，只做 GGUF 专家池与 helper prefill）。其它模型/量化需自行测。
+
+```sh
+git clone https://github.com/ifpig/Maya-HelperPool.git
+cd Maya-HelperPool
+./setup.sh            # 上游的一键 setup：选模型、下载/打包、编译、启动；详细见 docs/SETUP.md
+# 或手工编译 maya-ds4（见上游 docs/SETUP.md）：
+# cmake -S . -B build-sm61-86 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="61;86"
+# cmake --build build-sm61-86 --target maya-ds4 -j16
+```
+
+1. 用 GPU UUID 固定顺序：`CUDA_DEVICE_ORDER=PCI_BUS_ID` + `CUDA_VISIBLE_DEVICES=<3080-UUID>,<P40-1-UUID>,<P40-2-UUID>`；`--gpus 0` 选主卡（3080），`DS4_HELPER=1,2` 选中 2 张 P40。
+2. 先只开 **`DS4_HELPER=1,2`、`DS4_HELPER_GB=24.5,24.5`、`DS4_HELPER_RECENT=4`、`DS4_FLOW_HELPER=1`、`DS4_HELPER_CHECK=1`**（本机每张 P40 24 GB 关 ECC；`24.5 GB` 是辅助池预留，留足 KV/DSpark/scratch），看日志出现每张 helper 的 CHECK 通过、`helper_dead=0`。
+3. 再开 **`DS4_HELPER_PROMPT=1` / `F16=1` / `OVERLAP=1`**；`MIN_T` / `MAX_T` 要用**自己模型的 `new_tokens` 做 10 档精扫**（不要按总上下文）。本机 1214 IQ3_S 的拐点在 (4096, 6144)，实测取 **384 / 4096**；其他模型/量化/CPU 可能不同。
+4. `--cpu-threads` = **物理核数 −4**（本机 32−4=28），并用 `MAYA_DS4_CPU_LANE_CPUS` 显式绑到跨 L3/CCX 的物理核 **0,2,…,30,1,5,…,29,3,11,19,27**；先跑纯只读内存带宽曲线验证（本机 28T 139.71、32T 144.70 GB/s，多 4 核只多 3.6%，但 32T 反而因状态波动输 6.6%）。
+5. DSpark：保持 `MAYA_DS4_DSPARK_CUM=0.35`，**不传 `--dspark-conf`**（默认 0.50；0.35 显著慢 8.44%）。`DS4_DSPARK_SAMPLE=1`（裸名，严禁 `MAYA_` 前缀）只在 `temperature>0` 生效；本机暖页后 +0.31% 未过门禁，可不设。`MAYA_DS4_DRAFT_COST=1` 未过门禁。`MAYA_DS4_DRAFT_VRAM=0` / `MAYA_DS4_MARKOV_Q8=1` 照抄。
+6. **找自己的最佳参数的方法**：先照抄定版基线 → 用你自己的固定题做单变量 ABBA（见下）→ 只把过了“**主指标点值 ≥+1.5%~+2% 且 95% CI>0、副指标不退化**”的开关留下来。不要看单次点值；注意 `engram_ms` 冷盘会让 Decode 少 10%–30%，每块要先预热到 ~0.5 ms，否则会重复我们 `R5-1A` 的“冷页假赢”。
+
+```sh
+# 固定基座（本机 1214 IQ3_S 的定版）；DS4_HELPER_PROMPT_MAX_T/MIN_T 按自己硬件扫描
+DS4_HELPER=1,2  DS4_HELPER_GB=24.5,24.5  DS4_HELPER_RECENT=4  DS4_FLOW_HELPER=1  DS4_HELPER_CHECK=1 \
+DS4_HELPER_PROMPT=1  DS4_HELPER_PROMPT_F16=1  DS4_HELPER_OVERLAP=1  DS4_HELPER_PROMPT_MIN_T=384  DS4_HELPER_PROMPT_MAX_T=4096 \
+MAYA_DS4_DSPARK_CUM=0.35  MAYA_DS4_DRAFT_VRAM=0  MAYA_DS4_MARKOV_Q8=1 \
+MAYA_DS4_CPU_LANE_CPUS=0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30,1,5,9,13,17,21,25,29,3,11,19,27 \
+maya-ds4 --serve --pack <你的 DeepSeek-V4.1-Flash-1214 UD-IQ3_S pack> --max-context 1048576 --tp 1 --gpus 0 \
+  --threads on --cpu-threads 28 --parallel 1 --vision on --dspark on --reserve-mib 768
+```
+
+> 不同硬件（主卡带宽/显存、内存通道数、P40 数量）请重新测：这套定版参数只对我们这台 `EPYC 7532 + 256 GiB DDR4-2933 + 3080 20G + 2×P40 24G` 的 `DeepSeek-V4.1-Flash-1214 UD-IQ3_S` 负责。我们只验证了 Linux；上游的 Windows/AMD 支持不代表这里都测过。
+
+## 7. 欢迎讨论与 PR
+
+这只是一个人在 2026 年底折腾出来的社区 Fork，远没到完美。欢迎 Issue / PR 一起研究：
+
+- **更多 P40 辅助卡**（3 张？更多？）— N-helper 池的扩展性、上限、PCIe 拓扑；我们的 2 张只是起点。
+- **让 P40 参与 host 专家 Prefill** — M2 的真实 GEMM 已测出瓶颈（3.30 TFLOPS），有没有更快的 IQ3_S/Q3_K kernel 或按 token 归约后只回传的优化？能过 25% 我们就立项。
+- **CUDA Graphs / launch 融合 / 尾波调度** — 3080 只剩 358 MiB free；如果腾得出来，或找到不需要额外显存的路径，请试。
+- **DSpark / 投机采样新方案** — DFlash2 只有 GLM 路径（DeepSeek 不适用）；若有支持 DeepSeek-V4.1 的 drafter 或新采样策略，欢迎。
+- **其它量化/平台** — 换模型、换主卡、换 CPU、换 P40 数量后的数据，只要能复现（同题、N、CI），都欢迎贴。
+
+> **Maya-HelperPool (`helperpool-v1.0.0`)** — *非官方社区 Fork of [Project Maya](https://github.com/mw00/project-maya)（基于 `v1.2.19`）；与 Peasant Smith / Project Maya 无隶属、无背书。* 延续上游 [MIT License](LICENSE)；Qwen4 引擎保留其 Project Maya Attribution License 1.0（见 [LICENSES.md](LICENSES.md)）。
+>
+> **以下（从 “Project Maya” 大标题起）为上游 Project Maya README 的原文，保留供查阅；本项目特有内容以以上各节为准。**
+
+---
 
 ---
 
